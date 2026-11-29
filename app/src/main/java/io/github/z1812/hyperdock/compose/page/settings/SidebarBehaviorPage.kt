@@ -247,7 +247,7 @@ private const val SECTION_ALL_APPS = "all_apps"
 private const val SECTION_NATIVE_QUICK_FUNCTIONS = "native_quick_functions"
 private const val SECTION_SHORTCUTS = "shortcuts"
 private const val SECTION_QUICK_ACTIONS = "quick_actions"
-private const val DEFAULT_SECTION_ORDER = "all_apps,native_quick_functions,shortcuts,quick_actions"
+private const val DEFAULT_SECTION_ORDER = "native_quick_functions,shortcuts,quick_actions,all_apps"
 private val DEFAULT_VISIBLE_SECTIONS = setOf(SECTION_ALL_APPS, SECTION_NATIVE_QUICK_FUNCTIONS, SECTION_SHORTCUTS, SECTION_QUICK_ACTIONS)
 
 @Composable

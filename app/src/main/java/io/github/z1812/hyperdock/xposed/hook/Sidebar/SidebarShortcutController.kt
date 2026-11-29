@@ -1925,9 +1925,15 @@ internal object SidebarShortcutController {
         // 这里给一次延迟兜底，等原生展开动画把列表挂上来后再定位。
         iconHandler.postDelayed({
             if (!scrollToAppsPending) return@postDelayed
-            if (appsSectionStart > 0) SidebarColumnsHook.scrollPanelTo(appsSectionStart)
-            scrollToAppsPending = false
-        }, 450L)
+            scheduleScrollToApps()
+            // 兜底只尝试一次，避免标记长期挂着。
+            iconHandler.postDelayed({
+                if (scrollToAppsPending) {
+                    logNow("scrollToApps give up start=${resolveAppsSectionStart()}")
+                    scrollToAppsPending = false
+                }
+            }, 900L)
+        }, 600L)
     }
 
     /**
@@ -1937,12 +1943,16 @@ internal object SidebarShortcutController {
      * 首屏直接是最近应用，上方那段快捷方式需要自己上滑才看到。
      */
     private fun scheduleScrollToApps() {
+        // 宿主先提交一版「还没分组」的列表，真正的分组列表是随后的第二次提交。
+        // 没有注入标题说明还没分组：保留标记，等下一次提交再定位。
+        val grouped = activeAdapterModels.any { isInjectedTitle(it) }
         val position = resolveAppsSectionStart()
-        logNow("scrollToApps requested start=$position raw=$appsSectionStart pending=$scrollToAppsPending")
-        // 宿主先提交一版「还没分组」的列表（此时应用段就在 0 位，没有可滚的目标），
-        // 真正的分组列表是随后的第二次提交。这里不清标记，等那一次再定位；
-        // 否则第一次打开面板永远停在顶部（快捷功能那一段）。
-        if (position <= 0) return
+        logNow("scrollToApps grouped=$grouped start=$position raw=$appsSectionStart pending=$scrollToAppsPending")
+        if (!grouped) return
+        if (position <= 0) {
+            scrollToAppsPending = false
+            return
+        }
         // 跨 ClassLoader 不能直接引用 RecyclerView，滚动由 ColumnsHook 反射执行。
         SidebarColumnsHook.scrollPanelTo(position)
         scrollToAppsPending = false

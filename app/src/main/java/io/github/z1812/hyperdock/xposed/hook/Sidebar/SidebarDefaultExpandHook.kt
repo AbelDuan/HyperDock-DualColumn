@@ -69,6 +69,7 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
+            log(module, "open callback opening=$opening args=${chain.args.joinToString(",") { it?.javaClass?.simpleName ?: "null" }} autoExpand=${autoExpandEnabled()}")
             sidebarOpen.set(opening)
             if (opening && ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false)) {
                 chain.args.firstOrNull()?.let { findRootView(it)?.visibility = View.VISIBLE }
@@ -208,8 +209,12 @@ object SidebarDefaultExpandHook : BaseHook() {
      * 仅在普通 Dock（type == 4）且尚未展开时执行。
      */
     private fun expandAllApps(module: XposedModule, turbo: Any?) {
-        if (!autoExpandEnabled()) return
+        if (!autoExpandEnabled()) {
+            logWarn(module, "expand skipped: auto expand disabled")
+            return
+        }
         val target = turbo ?: return
+        log(module, "expand start dock=${target.javaClass.simpleName}")
         val dockLayout = findDockLayout(target)
         if (dockLayout == null) {
             logWarn(module, "expand skipped: dock layout not found")

@@ -1115,10 +1115,16 @@ object SidebarColumnsHook : BaseHook() {
      * 优先取已经挂到窗口上的那个；刚展开的一瞬间列表可能还没 attach，此时退回
      * 「可见但尚未 attach」的实例——对它设置滚动位置同样有效，宿主 attach 后即生效。
      */
-    internal fun allAppsRecycler(): View? =
-        allAppsTargets.firstOrNull { it.isAttachedToWindow && it.visibility == View.VISIBLE }
-            ?: allAppsTargets.firstOrNull { it.visibility == View.VISIBLE }
-            ?: allAppsTargets.firstOrNull()
+    internal fun allAppsRecycler(): View? {
+        val all = allAppsTargets.toList()
+        if (all.isEmpty()) return null
+        // 面板重建过会留下多个实例：优先「已 attach + 可见 + 有子 View」中面积最大的那个，
+        // 避免把滚动下给一个已经离屏的旧列表。
+        val shown = all.filter { it.isAttachedToWindow && it.isShown && (it as? ViewGroup)?.childCount ?: 0 > 0 }
+        return (shown.ifEmpty {
+            all.filter { it.visibility == View.VISIBLE }.ifEmpty { all }
+        }).maxByOrNull { it.width * it.height }
+    }
 
     /**
      * 把「全部应用」面板滚到指定位置。
@@ -1151,27 +1157,32 @@ object SidebarColumnsHook : BaseHook() {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post {
             val firstVisible = firstVisiblePosition(recycler)
-            logNow("scrollPanel target=$position attempt=$attempt first=$firstVisible children=${(recycler as? ViewGroup)?.childCount ?: -1}")
+            logNow("scrollPanel target=$position attempt=$attempt first=$firstVisible " +
+                "children=${(recycler as? ViewGroup)?.childCount ?: -1} " +
+                "size=${recycler.width}x${recycler.height} cls=${recycler.javaClass.simpleName}")
             if (firstVisible >= position - 1) {
                 // 已经在目标位置（或更下面），不再打断。
                 return@post
             }
-            val scrolled = runCatching {
-                recycler.javaClass
-                    .getMethod("scrollToPosition", Integer.TYPE)
-                    .invoke(recycler, position)
+            // GridLayoutManager 下 scrollToPositionWithOffset 才是精确落位；先走它，
+            // 失败再退回 RecyclerView.scrollToPosition。
+            val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull()
+            val viaLayoutManager = runCatching {
+                lm?.javaClass?.methods
+                    ?.firstOrNull { method ->
+                        method.name.startsWith("scrollToPositionWithOffset") &&
+                            method.parameterCount == 2 &&
+                            method.parameterTypes.all { it == Integer.TYPE }
+                    }
+                    ?.apply { isAccessible = true }
+                    ?.invoke(lm, position, 0)
                 true
             }.getOrDefault(false)
-            if (!scrolled) {
-                val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull()
+            if (!viaLayoutManager) {
                 runCatching {
-                    lm?.javaClass?.methods
-                        ?.firstOrNull { method ->
-                            method.name.startsWith("scrollToPositionWithOffset") &&
-                                method.parameterCount == 2 &&
-                                method.parameterTypes.all { it == Integer.TYPE }
-                        }
-                        ?.invoke(lm, position, 0)
+                    recycler.javaClass
+                        .getMethod("scrollToPosition", Integer.TYPE)
+                        .invoke(recycler, position)
                 }
             }
             // 宿主提交数据后常会自己滚回顶部，用「首可见位置」校验后补滚。

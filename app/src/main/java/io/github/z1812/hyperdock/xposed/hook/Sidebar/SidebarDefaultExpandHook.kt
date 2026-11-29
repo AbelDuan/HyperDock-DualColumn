@@ -311,7 +311,48 @@ object SidebarDefaultExpandHook : BaseHook() {
         SidebarShortcutController.notifySidebarOpened()
         if (!autoExpandEnabled() || SidebarColumnsHook.isAllAppsPanelOpen()) return
         val view = turbo as? View ?: return
-        view.postDelayed({ expandAllApps(module, view) }, 200L)
+        view.postDelayed({
+            // 优先走原生点击：它会完整跑一遍宿主自己的展开流程（含面板创建与挂载）。
+            // 直接反射调用展开方法在本机只创建了面板对象、没有挂到视图树上（详见
+            // expand candidates 日志：before=null after=w 但界面无变化），因此作为后备。
+            if (!clickAllAppsEntry(module, view)) {
+                expandAllApps(module, view)
+            }
+        }, 200L)
+    }
+
+    /**
+     * 找到侧边栏底部的「全部应用」入口并点击它。
+     *
+     * 这是宿主的原生展开路径，等价于用户手动点一下该图标；比反射调展开方法稳。
+     * 图标文案随系统语言变化，这里按可访问性描述匹配常见写法。
+     */
+    private fun clickAllAppsEntry(module: XposedModule, root: View): Boolean {
+        val labels = listOf("全部应用", "所有应用", "应用列表", "All apps", "All Apps", "App drawer")
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        var depth = 0
+        while (queue.isNotEmpty() && depth++ < 400) {
+            val view = queue.removeFirst()
+            val description = view.contentDescription?.toString().orEmpty()
+            if (description.isNotBlank() && labels.any { description.contains(it, ignoreCase = true) }) {
+                val clicked = runCatching { view.performClick() }.getOrDefault(false)
+                if (clicked) {
+                    log(module, "all-apps entry clicked via '${description}'")
+                    return true
+                }
+                if (view.isClickable) {
+                    view.callOnClick()
+                    log(module, "all-apps entry callOnClick via '${description}'")
+                    return true
+                }
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) queue.add(view.getChildAt(index))
+            }
+        }
+        logWarn(module, "all-apps entry not found; falling back to native expand")
+        return false
     }
 
     private fun findPanelField(target: Any): Field? {

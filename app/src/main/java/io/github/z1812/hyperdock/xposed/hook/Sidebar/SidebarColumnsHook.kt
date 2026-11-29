@@ -1107,6 +1107,10 @@ object SidebarColumnsHook : BaseHook() {
         runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
     }
 
+    /** 当前存活且已挂到窗口上的「全部应用」面板列表；展开后定位滚动要用它。 */
+    internal fun allAppsRecycler(): View? =
+        allAppsTargets.firstOrNull { it.isAttachedToWindow && it.visibility == View.VISIBLE }
+
     /** 列表实际已应用的列数，宽度尚未就绪时不能把目标两列当作已生效。 */
     internal fun currentColumns(recycler: View): Int = appliedColumns[recycler] ?: 1
 

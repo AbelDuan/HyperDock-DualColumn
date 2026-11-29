@@ -74,17 +74,19 @@ object SidebarDefaultExpandHook : BaseHook() {
                 chain.args.firstOrNull()?.let { findRootView(it)?.visibility = View.VISIBLE }
             }
             val result = chain.proceed()
+            // 每次打开都标记「提交后定位到最近应用」，由列表注入方在数据到位时滚一次。
+            if (opening) SidebarShortcutController.notifySidebarOpened()
             if (opening && autoExpandEnabled()) {
                 val wrapper = chain.args.firstOrNull() ?: return@intercept result
                 val panel = findPanelLayout(wrapper)
                 if (panel != null) {
                     preparePanelHooks(module, panel)
-                    expandAllApps(panel)
+                    expandAllApps(module, panel)
                 } else {
                     findRootView(wrapper)?.post {
                         findPanelLayout(wrapper)?.let {
                             preparePanelHooks(module, it)
-                            expandAllApps(it)
+                            expandAllApps(module, it)
                         }
                     }
                 }
@@ -205,12 +207,22 @@ object SidebarDefaultExpandHook : BaseHook() {
      * 触发原生“展开全部应用”流程，但跳过其入场动画。
      * 仅在普通 Dock（type == 4）且尚未展开时执行。
      */
-    private fun expandAllApps(turbo: Any?) {
+    private fun expandAllApps(module: XposedModule, turbo: Any?) {
         if (!autoExpandEnabled()) return
         val target = turbo ?: return
-        val dockLayout = findDockLayout(target) ?: return
-        if (!isNormalDock(target)) return
-        if (hasVisibleToolbox(target)) return
+        val dockLayout = findDockLayout(target)
+        if (dockLayout == null) {
+            logWarn(module, "expand skipped: dock layout not found")
+            return
+        }
+        if (!isNormalDock(target)) {
+            logWarn(module, "expand skipped: dock type is not DockAssistantView")
+            return
+        }
+        if (hasVisibleToolbox(target)) {
+            logWarn(module, "expand skipped: toolbox visible")
+            return
+        }
         val staggered = autoExpandEnabled() &&
             ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false) &&
             ConfigManager.getBoolean(PrefKeys.SIDEBAR_STAGGERED_EXPAND, false)

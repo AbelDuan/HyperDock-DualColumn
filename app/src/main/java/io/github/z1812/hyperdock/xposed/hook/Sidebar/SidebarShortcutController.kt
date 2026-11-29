@@ -223,6 +223,11 @@ internal object SidebarShortcutController {
     @Volatile private var lastInjectResult: List<Any> = emptyList()
     @Volatile private var lastInjectGeneration = -1
 
+    /** 注入后的列表里「全部应用」段的起始下标；-1 表示本次没有应用段。 */
+    @Volatile private var appsSectionStart = -1
+    /** 侧边栏刚打开：下一次列表提交后把面板滚到应用段（最近使用/多任务应用）。 */
+    @Volatile private var scrollToAppsPending = false
+
     private fun log(module: XposedModule, message: String) {
         Log.log(module, Log.DEBUG, TAG, message)
     }
@@ -1007,6 +1012,7 @@ internal object SidebarShortcutController {
 
         val result = ArrayList<Any>(filtered.size + quickFunctions.size + ordered.size + 2)
         var created = 0
+        var appsStart = -1
         fun beginSection() {
             if (result.isNotEmpty()) dividerModel?.let { result.add(it) }
         }
@@ -1014,6 +1020,7 @@ internal object SidebarShortcutController {
             when (section) {
                 SECTION_ALL_APPS -> if (SidebarSectionConfig.enabled(SECTION_ALL_APPS, null) && nativeAllApps.isNotEmpty()) {
                     beginSection()
+                    if (appsStart < 0) appsStart = result.size
                     result.addAll(nativeAllApps)
                 }
                 SECTION_NATIVE_QUICK_FUNCTIONS -> if (SidebarSectionConfig.enabled(SECTION_NATIVE_QUICK_FUNCTIONS, null) && nativeQuickFunctions.isNotEmpty()) {
@@ -1035,6 +1042,8 @@ internal object SidebarShortcutController {
         officialItemCount = nativeAllApps.size + nativeQuickFunctions.size
         injectedTail = result.filter { it !in filtered }
         activeAdapterModels = result
+        appsSectionStart = appsStart
+        if (scrollToAppsPending) iconHandler.postDelayed({ scheduleScrollToApps() }, 60L)
         if (ordered.isNotEmpty() && created == 0) {
             log(module, "shortcut models unavailable: requested=${ordered.size} quickInfoFields=${quickInfoStringFields.size}")
         }
@@ -1907,6 +1916,49 @@ internal object SidebarShortcutController {
         base.declaredMethods.asSequence()
             .filter { it.parameterCount == 0 && it.returnType == Void.TYPE }
             .forEach { method -> runCatching { method.isAccessible = true; method.invoke(lookup) } }
+    }
+
+    /**
+     * 侧边栏刚打开（或面板刚展开）：标记下一次列表提交后定位到应用段。
+     *
+     * 宿主在打开后才提交列表（缓存命中时甚至直接复用），所以滚动要等数据到位；
+     * 这里只置标记，真正的滚动在 [inject] 提交完列表后执行一次。
+     */
+    internal fun notifySidebarOpened() {
+        scrollToAppsPending = true
+        // 面板缓存命中时宿主不会重新提交列表，[inject] 不会再跑一次；
+        // 这里给一次延迟兜底，等原生展开动画把列表挂上来后再定位。
+        iconHandler.postDelayed({
+            if (scrollToAppsPending) scheduleScrollToApps()
+        }, 450L)
+    }
+
+    /**
+     * 把「全部应用」面板滚到应用段起点。
+     *
+     * 应用段第一项就是最近使用/多任务应用（[sortByRecent] 已置顶），所以展开侧边栏后
+     * 首屏直接是最近应用，上方那段快捷方式需要自己上滑才看到。
+     */
+    private fun scheduleScrollToApps() {
+        val recycler = SidebarColumnsHook.allAppsRecycler() ?: return
+        recycler.post {
+            val position = appsSectionStart
+            if (position <= 0) {
+                scrollToAppsPending = false
+                return@post
+            }
+            val layoutManager = recycler.layoutManager
+            val ok = runCatching {
+                if (layoutManager is androidx.recyclerview.widget.GridLayoutManager) {
+                    layoutManager.scrollToPositionWithOffset(position, 0)
+                } else {
+                    recycler.scrollToPosition(position)
+                }
+                true
+            }.getOrDefault(false)
+            if (!ok) runCatching { recycler.scrollToPosition(position) }
+            scrollToAppsPending = false
+        }
     }
 
     private fun logNow(message: String) {

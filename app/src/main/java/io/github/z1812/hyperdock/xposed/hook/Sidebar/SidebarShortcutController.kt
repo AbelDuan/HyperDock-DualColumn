@@ -1924,7 +1924,9 @@ internal object SidebarShortcutController {
         // 面板缓存命中时宿主不会重新提交列表，[inject] 不会再跑一次；
         // 这里给一次延迟兜底，等原生展开动画把列表挂上来后再定位。
         iconHandler.postDelayed({
-            if (scrollToAppsPending) scheduleScrollToApps()
+            if (!scrollToAppsPending) return@postDelayed
+            if (appsSectionStart > 0) SidebarColumnsHook.scrollPanelTo(appsSectionStart)
+            scrollToAppsPending = false
         }, 450L)
     }
 
@@ -1936,10 +1938,10 @@ internal object SidebarShortcutController {
      */
     private fun scheduleScrollToApps() {
         val position = appsSectionStart
-        if (position <= 0) {
-            scrollToAppsPending = false
-            return
-        }
+        // 宿主先提交一版「还没分组」的列表（此时应用段就在 0 位，没有可滚的目标），
+        // 真正的分组列表是随后的第二次提交。这里不清标记，等那一次再定位；
+        // 否则第一次打开面板永远停在顶部（快捷功能那一段）。
+        if (position <= 0) return
         // 跨 ClassLoader 不能直接引用 RecyclerView，滚动由 ColumnsHook 反射执行。
         SidebarColumnsHook.scrollPanelTo(position)
         scrollToAppsPending = false

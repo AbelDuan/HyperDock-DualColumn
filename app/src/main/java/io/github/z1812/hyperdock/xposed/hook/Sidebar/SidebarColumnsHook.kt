@@ -1109,9 +1109,16 @@ object SidebarColumnsHook : BaseHook() {
         runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
     }
 
-    /** 当前存活且已挂到窗口上的「全部应用」面板列表；展开后定位滚动要用它。 */
+    /**
+     * 当前存活且可见的「全部应用」面板列表；展开后定位滚动要用它。
+     *
+     * 优先取已经挂到窗口上的那个；刚展开的一瞬间列表可能还没 attach，此时退回
+     * 「可见但尚未 attach」的实例——对它设置滚动位置同样有效，宿主 attach 后即生效。
+     */
     internal fun allAppsRecycler(): View? =
         allAppsTargets.firstOrNull { it.isAttachedToWindow && it.visibility == View.VISIBLE }
+            ?: allAppsTargets.firstOrNull { it.visibility == View.VISIBLE }
+            ?: allAppsTargets.firstOrNull()
 
     /**
      * 把「全部应用」面板滚到指定位置。
@@ -1122,25 +1129,46 @@ object SidebarColumnsHook : BaseHook() {
      * `scrollToPositionWithOffset`。
      */
     internal fun scrollPanelTo(position: Int) {
+        scrollPanelTo(position, attempt = 0)
+    }
+
+    /**
+     * @param attempt 重试序号。面板刚展开时列表可能还没有任何子 View，或者宿主在
+     *  提交数据后自己 `scrollToPosition(0)`，一次滚动会被覆盖；因此前几次重试
+     *  只是把同一个位置再落一遍（幂等），几百毫秒内收敛。
+     */
+    private fun scrollPanelTo(position: Int, attempt: Int) {
         if (position <= 0) return
-        val recycler = allAppsRecycler() ?: return
-        recycler.post {
+        val recycler = allAppsRecycler()
+        if (recycler == null) {
+            if (attempt < 6) {
+                allAppsTargets.firstOrNull()?.postDelayed({ scrollPanelTo(position, attempt + 1) }, 120L)
+            }
+            return
+        }
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        handler.post {
             val scrolled = runCatching {
                 recycler.javaClass
                     .getMethod("scrollToPosition", Integer.TYPE)
                     .invoke(recycler, position)
                 true
             }.getOrDefault(false)
-            if (scrolled) return@post
-            val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull() ?: return@post
-            runCatching {
-                lm.javaClass.methods
-                    .firstOrNull { method ->
-                        method.name.startsWith("scrollToPositionWithOffset") &&
-                            method.parameterCount == 2 &&
-                            method.parameterTypes.all { it == Integer.TYPE }
-                    }
-                    ?.invoke(lm, position, 0)
+            if (!scrolled) {
+                val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull()
+                runCatching {
+                    lm?.javaClass?.methods
+                        ?.firstOrNull { method ->
+                            method.name.startsWith("scrollToPositionWithOffset") &&
+                                method.parameterCount == 2 &&
+                                method.parameterTypes.all { it == Integer.TYPE }
+                        }
+                        ?.invoke(lm, position, 0)
+                }
+            }
+            // 列表还没填内容时滚动会被数据提交覆盖，前几轮补一次。
+            if (attempt < 3) {
+                handler.postDelayed({ scrollPanelTo(position, attempt + 1) }, 160L)
             }
         }
     }

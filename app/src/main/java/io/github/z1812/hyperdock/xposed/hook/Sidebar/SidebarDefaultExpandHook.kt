@@ -1,6 +1,7 @@
 package io.github.z1812.hyperdock.xposed.hook.Sidebar
 
 import android.app.Application
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import io.github.z1812.hyperdock.PrefKeys
@@ -15,6 +16,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.HashSet
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import org.luckypray.dexkit.DexKitBridge
 
 /**
@@ -67,9 +69,9 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookWrapperPreload(module, openMethod.parameterTypes[0])
         hookPanelReleaseWithDexKit(module, classLoader, openMethod.parameterTypes[0])
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
-        // 侧边栏真正的打开路径在本机不走 d.D（实测打开时不触发），改用 TurboLayout
-        // 的窗口可见性作为「侧边栏已滑出」的信号：可见即默认展开 + 定位最近应用。
-        hookTurboAutoExpand(module, classLoader)
+        // 本机滑出侧边栏不会调用 d.D，TurboLayout 也没有可 hook 的可见性回调；
+        // 实际可靠的信号是「dock 完成一次布局」（见 SidebarColumnsHook.notifyDockShown），
+        // 由那边回调 [onDockShown]。
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
             log(module, "open callback opening=$opening args=${chain.args.joinToString(",") { it?.javaClass?.simpleName ?: "null" }} autoExpand=${autoExpandEnabled()}")
@@ -292,47 +294,24 @@ object SidebarDefaultExpandHook : BaseHook() {
         }
     }
 
+    /** 防抖：dock 一次滑出会连续触发多次 apply。 */
+    private val lastAutoExpandAt = AtomicLong(0L)
+
     /**
-     * 以 TurboLayout 的窗口可见性作为侧边栏滑出的信号。
+     * dock 完成一次布局 = 侧边栏已经滑出来。
      *
-     * 本机实测：滑出侧边栏不会调用 d.D（那里挂着 open 回调），所以此前「默认展开」
-     * 从未生效。窗口从不可见变为可见即代表侧边栏被滑出，这里补上默认展开，
-     * 同时通知注入侧把列表定位到最近应用。
+     * 本机实测打开路径不经过 d.D（原先挂 open 回调的地方），TurboLayout 也没有可
+     * hook 的可见性回调，所以改用这个信号：先通知注入侧准备定位到最近应用，
+     * 再按需触发默认展开。面板已经展开时只定位、不重复展开。
      */
-    private fun hookTurboAutoExpand(module: XposedModule, loader: ClassLoader) {
-        val turbo = runCatching {
-            Class.forName("com.miui.gamebooster.windowmanager.newbox.TurboLayout", false, loader)
-        }.getOrNull()
-        if (turbo == null) {
-            logWarn(module, "turbo layout class unavailable; visibility hook disabled")
-            return
-        }
-        val method = runCatching { turbo.getDeclaredMethod("onWindowVisibilityChanged", Integer.TYPE) }
-            .recoverCatching { turbo.getMethod("onWindowVisibilityChanged", Integer.TYPE) }
-            .getOrNull()
-        if (method == null) {
-            logWarn(module, "turbo visibility hook unavailable")
-            return
-        }
-        method.isAccessible = true
-        runCatching {
-            module.hook(method).intercept { chain ->
-                val visibility = chain.args.firstOrNull() as? Int ?: View.GONE
-                val result = chain.proceed()
-                val self = chain.thisObject
-                // 若宿主没有覆写该方法，命中的会是 View 基类方法，thisObject 可能是任意 View；
-                // 只有 TurboLayout 自己才当作侧边栏滑出信号。
-                if (visibility == View.VISIBLE && self is View && turbo.isInstance(self)) {
-                    SidebarShortcutController.notifySidebarOpened()
-                    if (autoExpandEnabled() && !SidebarColumnsHook.isAllAppsPanelOpen()) {
-                        // 等宿主把面板容器与列表挂上来再展开。
-                        self.postDelayed({ expandAllApps(module, self) }, 220L)
-                    }
-                }
-                result
-            }
-            log(module, "turbo visibility hook installed")
-        }.onFailure { logWarn(module, "turbo visibility hook failed: ${it.message}") }
+    internal fun onDockShown(module: XposedModule, turbo: Any) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAutoExpandAt.get() < 600L) return
+        lastAutoExpandAt.set(now)
+        SidebarShortcutController.notifySidebarOpened()
+        if (!autoExpandEnabled() || SidebarColumnsHook.isAllAppsPanelOpen()) return
+        val view = turbo as? View ?: return
+        view.postDelayed({ expandAllApps(module, view) }, 200L)
     }
 
     private fun findPanelField(target: Any): Field? {

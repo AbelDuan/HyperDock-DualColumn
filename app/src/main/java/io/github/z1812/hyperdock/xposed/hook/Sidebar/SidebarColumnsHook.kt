@@ -1097,6 +1097,9 @@ object SidebarColumnsHook : BaseHook() {
         }
         if (!sizeOk) logWarn(module, "panel width not applied for columns=$columns")
         applyColumnCount(module, recycler, columns)
+        // dock 每次滑出都会走到这里（日志里每次开合都有一组 panel size 记录），
+        // 用它作为「侧边栏已出现」的信号去触发默认展开与定位。
+        notifyDockShown(module, view)
         if (converge) {
             view.postDelayed({ apply(module, view, converge = false) }, CONVERGE_DELAY_MS)
         }
@@ -1105,6 +1108,20 @@ object SidebarColumnsHook : BaseHook() {
     /** 当前是否存在可见的工具箱面板（音频/视频/会议/游戏等功能调整）。 */
     internal fun boxPanelVisible(): Boolean = boxPanels.values.any {
         runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
+    }
+
+    /** 从 dock 往上找 TurboLayout 实例，交给默认展开逻辑。 */
+    private fun notifyDockShown(module: XposedModule, dock: View) {
+        val turboType = turboClass ?: return
+        var parent: android.view.ViewParent? = dock.parent
+        var depth = 0
+        while (parent != null && depth++ < 8) {
+            if (turboType.isInstance(parent)) {
+                SidebarDefaultExpandHook.onDockShown(module, parent)
+                return
+            }
+            parent = (parent as? View)?.parent
+        }
     }
 
     /** 全部应用面板当前是否展开（原生「全部应用」图标的选中态）。 */

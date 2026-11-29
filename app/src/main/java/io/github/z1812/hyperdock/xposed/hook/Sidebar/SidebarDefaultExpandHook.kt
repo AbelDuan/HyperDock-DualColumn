@@ -309,6 +309,7 @@ object SidebarDefaultExpandHook : BaseHook() {
         if (now - lastAutoExpandAt.get() < 600L) return
         lastAutoExpandAt.set(now)
         SidebarShortcutController.notifySidebarOpened()
+        log(module, "dockShown autoExpand=${autoExpandEnabled()} panelOpen=${SidebarColumnsHook.isAllAppsPanelOpen()}")
         if (!autoExpandEnabled() || SidebarColumnsHook.isAllAppsPanelOpen()) return
         val view = turbo as? View ?: return
         view.postDelayed({

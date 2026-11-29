@@ -323,37 +323,34 @@ object SidebarDefaultExpandHook : BaseHook() {
     }
 
     /**
-     * 找到侧边栏底部的「全部应用」入口并点击它。
+     * 点击侧边栏底部的「全部应用」入口。
      *
-     * 这是宿主的原生展开路径，等价于用户手动点一下该图标；比反射调展开方法稳。
-     * 图标文案随系统语言变化，这里按可访问性描述匹配常见写法。
+     * 该图标没有可匹配的 contentDescription（实测为空），但它是 dock 里位置最靠下的
+     * 可点击项：图标列表在其上方，四宫格按钮贴在底部。按「最靠下的可点击 View」
+     * 选中它再 performClick，即可走上宿主原生的展开流程。
      */
     private fun clickAllAppsEntry(module: XposedModule, root: View): Boolean {
-        val labels = listOf("全部应用", "所有应用", "应用列表", "All apps", "All Apps", "App drawer")
-        val queue = ArrayDeque<View>()
-        queue.add(root)
-        var depth = 0
-        while (queue.isNotEmpty() && depth++ < 400) {
-            val view = queue.removeFirst()
-            val description = view.contentDescription?.toString().orEmpty()
-            if (description.isNotBlank() && labels.any { description.contains(it, ignoreCase = true) }) {
-                val clicked = runCatching { view.performClick() }.getOrDefault(false)
-                if (clicked) {
-                    log(module, "all-apps entry clicked via '${description}'")
-                    return true
-                }
-                if (view.isClickable) {
-                    view.callOnClick()
-                    log(module, "all-apps entry callOnClick via '${description}'")
-                    return true
-                }
+        val clickables = ArrayList<Pair<View, Int>>()
+        fun walk(view: View, depth: Int) {
+            if (depth > 6) return
+            if (view.isClickable && view.visibility == View.VISIBLE && view.width > 0 && view.height > 0) {
+                val location = IntArray(2)
+                view.getLocationOnScreen(location)
+                clickables.add(view to location[1])
             }
             if (view is ViewGroup) {
-                for (index in 0 until view.childCount) queue.add(view.getChildAt(index))
+                for (index in 0 until view.childCount) walk(view.getChildAt(index), depth + 1)
             }
         }
-        logWarn(module, "all-apps entry not found; falling back to native expand")
-        return false
+        walk(root, 0)
+        val target = clickables.maxByOrNull { it.second }?.first
+        if (target == null) {
+            logWarn(module, "no clickable dock entry; falling back to native expand")
+            return false
+        }
+        val clicked = runCatching { target.performClick() }.getOrDefault(false)
+        log(module, "dock bottom entry ${target.javaClass.simpleName} ${target.width}x${target.height} clicked=$clicked")
+        return clicked
     }
 
     private fun findPanelField(target: Any): Field? {

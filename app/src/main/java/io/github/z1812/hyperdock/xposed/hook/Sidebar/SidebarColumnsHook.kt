@@ -1107,6 +1107,9 @@ object SidebarColumnsHook : BaseHook() {
         runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
     }
 
+    /** 全部应用面板当前是否展开（原生「全部应用」图标的选中态）。 */
+    internal fun isAllAppsPanelOpen(): Boolean = allAppsPanelOpen
+
     /** 当前存活且已挂到窗口上的「全部应用」面板列表；展开后定位滚动要用它。 */
     internal fun allAppsRecycler(): View? =
         allAppsTargets.firstOrNull { it.isAttachedToWindow && it.visibility == View.VISIBLE }

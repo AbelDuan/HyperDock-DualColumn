@@ -67,6 +67,9 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookWrapperPreload(module, openMethod.parameterTypes[0])
         hookPanelReleaseWithDexKit(module, classLoader, openMethod.parameterTypes[0])
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
+        // 侧边栏真正的打开路径在本机不走 d.D（实测打开时不触发），改用 TurboLayout
+        // 的窗口可见性作为「侧边栏已滑出」的信号：可见即默认展开 + 定位最近应用。
+        hookTurboAutoExpand(module, classLoader)
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
             log(module, "open callback opening=$opening args=${chain.args.joinToString(",") { it?.javaClass?.simpleName ?: "null" }} autoExpand=${autoExpandEnabled()}")
@@ -287,6 +290,47 @@ object SidebarDefaultExpandHook : BaseHook() {
             autoExpanding.set(false)
             silentAdd.set(previous)
         }
+    }
+
+    /**
+     * 以 TurboLayout 的窗口可见性作为侧边栏滑出的信号。
+     *
+     * 本机实测：滑出侧边栏不会调用 d.D（那里挂着 open 回调），所以此前「默认展开」
+     * 从未生效。窗口从不可见变为可见即代表侧边栏被滑出，这里补上默认展开，
+     * 同时通知注入侧把列表定位到最近应用。
+     */
+    private fun hookTurboAutoExpand(module: XposedModule, loader: ClassLoader) {
+        val turbo = runCatching {
+            Class.forName("com.miui.gamebooster.windowmanager.newbox.TurboLayout", false, loader)
+        }.getOrNull()
+        if (turbo == null) {
+            logWarn(module, "turbo layout class unavailable; visibility hook disabled")
+            return
+        }
+        val method = runCatching { turbo.getDeclaredMethod("onWindowVisibilityChanged", Integer.TYPE) }
+            .recoverCatching { turbo.getMethod("onWindowVisibilityChanged", Integer.TYPE) }
+            .getOrNull()
+        if (method == null) {
+            logWarn(module, "turbo visibility hook unavailable")
+            return
+        }
+        method.isAccessible = true
+        runCatching {
+            module.hook(method).intercept { chain ->
+                val visibility = chain.args.firstOrNull() as? Int ?: View.GONE
+                val result = chain.proceed()
+                val self = chain.thisObject
+                if (visibility == View.VISIBLE && self is View) {
+                    SidebarShortcutController.notifySidebarOpened()
+                    if (autoExpandEnabled() && !SidebarColumnsHook.isAllAppsPanelOpen()) {
+                        // 等宿主把面板容器与列表挂上来再展开。
+                        self.postDelayed({ expandAllApps(module, self) }, 220L)
+                    }
+                }
+                result
+            }
+            log(module, "turbo visibility hook installed")
+        }.onFailure { logWarn(module, "turbo visibility hook failed: ${it.message}") }
     }
 
     private fun findPanelField(target: Any): Field? {

@@ -962,8 +962,18 @@ internal object SidebarShortcutController {
         // 不属于应用列表，关掉“显示系统应用”时也必须原样保留，否则点击添加
         // 后条目被过滤掉，表现为闪一下又没加上。
         val sourceDivider = source.indexOfFirst { isDividerModel(it) }
-        val appsSource = if (sourceDivider >= 0) source.take(sourceDivider) else source
-        val quickSource = if (sourceDivider >= 0) source.drop(sourceDivider + 1) else emptyList()
+        // 宿主有时不给分割线模型：这时按模型类型把原生「快捷功能」项切出来，
+        // 否则它们会混在应用段最前面，展开后首屏仍是那批图标。
+        val appsSource = if (sourceDivider >= 0) {
+            source.take(sourceDivider)
+        } else {
+            source.filterNot { isNativeQuickFunctionModel(it) }
+        }
+        val quickSource = if (sourceDivider >= 0) {
+            source.drop(sourceDivider + 1)
+        } else {
+            source.filter { isNativeQuickFunctionModel(it) }
+        }
         val filteredApps = filterCustomApps(appsSource, rankedPackages.toHashSet())
         val filtered = if (sourceDivider >= 0) {
             filteredApps + source[sourceDivider] + quickSource
@@ -989,7 +999,7 @@ internal object SidebarShortcutController {
         // Divider is a layout separator, not part of either native section.
         // Keep it out of the section payload so reordering cannot move it with
         // one particular section; it is inserted between rendered sections below.
-        val nativeQuickFunctions = if (dividerIndex >= 0) filtered.drop(dividerIndex + 1) else emptyList()
+        val nativeQuickFunctions = if (dividerIndex >= 0) filtered.drop(dividerIndex + 1) else quickSource
         val hasSectionConfig = ConfigManager.contains(PrefKeys.SIDEBAR_SECTION_CONFIGURED)
         if (!hasSectionConfig && quickFunctions.isEmpty() && ordered.isEmpty()) {
             injectedPrefixSize = 0
@@ -1127,6 +1137,19 @@ internal object SidebarShortcutController {
             if (looksLikeQuickFunction(item)) return@any false
             packageNameOf(item, emptySet()).isNullOrEmpty()
         }
+    }
+
+    /**
+     * 原生「快捷功能」条目（非应用、非标题、非分割线、非注入项）。
+     *
+     * 宿主提交的列表并不总是带分割线模型；没有分割线时只能按类型把这一段切出来。
+     */
+    private fun isNativeQuickFunctionModel(item: Any): Boolean {
+        if (isInjectedTitle(item) || isInjectedShortcut(item)) return false
+        if (isDividerModel(item)) return false
+        if (titleModelType?.isInstance(item) == true) return false
+        if (item.javaClass.simpleName.contains("App", ignoreCase = true)) return false
+        return looksLikeQuickFunction(item)
     }
 
     /** 宿主的“快捷功能”模型：没有包名，但带 QuickInfo 或类名含 Shortcut/Title。 */

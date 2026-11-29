@@ -201,6 +201,8 @@ internal object SidebarShortcutController {
     @Volatile private var officialItemCount = 0
     @Volatile private var injectedTail: List<Any> = emptyList()
     @Volatile private var activeAdapterModels: List<Any> = emptyList()
+    /** 当前生效的 SpanSizeLookup 实例。 */
+    @Volatile private var activeSpanLookup: Any? = null
     private var modelRootType: Class<*>? = null
     private var titleModelType: Class<*>? = null
     private var shortcutModelType: Class<*>? = null
@@ -274,7 +276,9 @@ internal object SidebarShortcutController {
                             if (isLikelyAllAppsList(list)) {
                                 val injected = inject(module, list)
                                 if (injected !== list) stateFlowSynchronized = true
-                                return@intercept chain.proceed(arrayOf<Any?>(injected))
+                                val result = chain.proceed(arrayOf<Any?>(injected))
+                                invalidateSpanCache()
+                                return@intercept result
                             }
                         } else {
                             // The main content flow emits C5724g0.c.b, not a raw
@@ -304,7 +308,9 @@ internal object SidebarShortcutController {
                     if (isLikelyAllAppsList(original)) {
                         val injected = inject(module, original)
                         activeAdapterModels = injected
-                        chain.proceed(arrayOf<Any?>(injected))
+                        val result = chain.proceed(arrayOf<Any?>(injected))
+                        invalidateSpanCache()
+                        result
                     } else {
                         chain.proceed()
                     }
@@ -318,6 +324,8 @@ internal object SidebarShortcutController {
                 module.hook(method).intercept { chain ->
                     val position = chain.args.getOrNull(0) as? Int
                         ?: return@intercept chain.proceed()
+                    // 记下当前 lookup 实例，列表变化时要靠它清 span 索引缓存。
+                    if (activeSpanLookup !== chain.thisObject) activeSpanLookup = chain.thisObject
                     val displayed = activeAdapterModels
                     fun fullLineSpan(): Int {
                         val limit = displayed.size.coerceAtMost(64)
@@ -1881,6 +1889,20 @@ internal object SidebarShortcutController {
         if (adapter != null && adapterTarget != null) {
             runCatching { adapter.invoke(adapterTarget, native) }
         }
+    }
+
+    /**
+     * 清掉 SpanSizeLookup 的 span 索引缓存。
+     *
+     * 我们按“标题/分割线占满整行”改写了 getSpanSize 的返回值，但库内部缓存的
+     * 行内索引仍按旧 span 记录；不清掉就会出现“一行只有 1 个图标还靠右”这种错行。
+     */
+    private fun invalidateSpanCache() {
+        val lookup = activeSpanLookup ?: return
+        val base = lookup.javaClass.superclass ?: return
+        base.declaredMethods.asSequence()
+            .filter { it.parameterCount == 0 && it.returnType == Void.TYPE }
+            .forEach { method -> runCatching { method.isAccessible = true; method.invoke(lookup) } }
     }
 
     private fun logNow(message: String) {

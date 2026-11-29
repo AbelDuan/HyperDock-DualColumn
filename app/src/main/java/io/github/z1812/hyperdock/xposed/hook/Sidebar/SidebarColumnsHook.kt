@@ -56,6 +56,16 @@ object SidebarColumnsHook : BaseHook() {
     /** 两列模式下的列数；1 表示保持原生。 */
     private const val COLUMN_COUNT = 2
 
+    /**
+     * 全部应用面板的列数。
+     *
+     * 宿主自己的 SpanSizeLookup 仍按原生列数（本机 5）判定「标题/分割线占满整行」，
+     * 面板被我们钉成 4 列后原样返回就会在滚动时抛
+     * `Item at position N requires 5 spans but GridLayoutManager has only 4 spans`
+     * 直接闪退。满行 span 必须与这里同源。
+     */
+    private const val ALL_APPS_PANEL_COLUMNS = 4
+
     private const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
     private const val RECYCLER_VIEW_CLASS = "androidx.recyclerview.widget.RecyclerView"
     private const val LAYOUT_MANAGER_CLASS = "androidx.recyclerview.widget.RecyclerView\$LayoutManager"
@@ -116,6 +126,19 @@ object SidebarColumnsHook : BaseHook() {
     private val allAppsGrids = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     /** 面板 grid -> 目标列数。 */
     private val allAppsGridColumns = Collections.synchronizedMap(WeakHashMap<Any, Int>())
+
+    /**
+     * SpanSizeLookup 实例 -> 它所属的 GridLayoutManager。
+     *
+     * 快捷方式注入侧要按「满行 = 真实 spanCount」返回 span。宿主自己的
+     * SpanSizeLookup 仍按原生列数（本机 5）算满行，而面板被钉成 4 列，
+     * 直接沿用宿主返回值就会在滚动时抛
+     * `Item at position N requires 5 spans but GridLayoutManager has only 4 spans`。
+     * 有了这张表就能读到 panel 真实的 spanCount，而不必凭常量猜。
+     */
+    private val lookupGrids = Collections.synchronizedMap(WeakHashMap<Any, Any>())
+    /** setSpanSizeLookup 是否已 hook（只装一次）。 */
+    @Volatile private var spanSetterHooked = false
     /** setSpanCount 是否已 hook（只装一次）。 */
     @Volatile private var spanCountLocked = false
     /** 定位开关：true 时完全不改造「全部应用」面板。 */
@@ -189,6 +212,9 @@ object SidebarColumnsHook : BaseHook() {
         log(module, "grid=${gridClass?.name} ctor=${gridCtor != null} linear=${linearClass != null}")
 
         hookRecyclerView(module, loader)
+        // 登记「SpanSizeLookup 实例 -> 它所属的 GridLayoutManager」：快捷方式 hook
+        // 要用该 grid 的真实 spanCount 作为满行上限，不能凭宿主返回值硬猜。
+        hookSpanSizeLookupSetter(module)
         // 不再 hook DockShortCutMenu.d：那是“快捷功能/侧边栏图标”面板，
         // 改它会打断系统原生的添加流程。全部应用面板只走 allapps adapter/setLayoutManager 路径。
         hookAllAppsAdapter(module, loader)
@@ -516,6 +542,7 @@ object SidebarColumnsHook : BaseHook() {
             installAllAppsSpanLookup(module, current, recycler, columns)
             forceExistingGridSpan(recycler, columns)
             appliedColumns[recycler] = columns
+            bindLookup(current)
             return
         }
         val grid = buildGrid(recycler.context, columns) ?: run {
@@ -529,6 +556,7 @@ object SidebarColumnsHook : BaseHook() {
             appliedColumns[recycler] = columns
             installAllAppsSpanLookup(module, grid, recycler, columns)
             forceExistingGridSpan(recycler, columns)
+            bindLookup(grid)
         } else {
             logWarn(module, "all-apps setLayoutManager failed")
         }
@@ -605,6 +633,78 @@ object SidebarColumnsHook : BaseHook() {
                     field.get(lm) as? Int
                 }.getOrNull()
             } ?: -1
+
+    /** 取某个 GridLayoutManager 当前的 SpanSizeLookup；自旋前先确保 span 类型已解析。 */
+    private fun spanLookupOf(grid: Any): Any? {
+        resolveSpanTypesQuietly()
+        val base = spanBase ?: return null
+        val getter = runCatching {
+            gridClass?.methods?.firstOrNull {
+                it.parameterCount == 0 && it.returnType == base
+            }?.apply { isAccessible = true }
+        }.getOrNull() ?: return null
+        return runCatching { getter.invoke(grid) }.getOrNull()
+    }
+
+    /** 不依赖 module 的 span 类型解析（只用于读取，失败返回 false）。 */
+    private fun resolveSpanTypesQuietly(): Boolean {
+        if (spanBase != null && spanSetter != null) return true
+        val gridType = gridClass ?: return false
+        val base = gridType.declaredClasses.firstOrNull { type ->
+            Modifier.isAbstract(type.modifiers) && type.declaredMethods.any { method ->
+                Modifier.isAbstract(method.modifiers) && method.returnType == Int::class.javaPrimitiveType &&
+                    method.parameterCount == 1 && method.parameterTypes[0] == Int::class.javaPrimitiveType
+            }
+        } ?: return false
+        spanBase = base
+        spanSetter = runCatching {
+            gridType.methods.firstOrNull { method ->
+                method.returnType == Void.TYPE && method.parameterCount == 1 && method.parameterTypes[0] == base
+            }?.apply { isAccessible = true }
+        }.getOrNull()
+        return true
+    }
+
+    /** 把 grid 当前的 SpanSizeLookup 记进 [lookupGrids]。 */
+    private fun bindLookup(grid: Any) {
+        val lookup = spanLookupOf(grid) ?: return
+        lookupGrids[lookup] = grid
+    }
+
+    /**
+     * 该 SpanSizeLookup 所属 grid 的真实列数；没登记过返回 null。
+     *
+     * 快捷方式注入侧只用它做上限：面板被钉成 4 列，宿主 lookup 返回的 5 会直接崩掉侧边栏。
+     */
+    internal fun panelSpanCount(lookup: Any?): Int? {
+        if (lookup == null) return null
+        val grid = lookupGrids[lookup] ?: return null
+        if (gridClass?.isInstance(grid) != true) return null
+        return readSpanCount(grid).takeIf { it > 0 }
+    }
+
+    /**
+     * 宿主给 grid 设置 SpanSizeLookup 时登记实例映射。
+     *
+     * 宿主自己创建 SpanSizeLookup 的时机不固定（构造 / 布局 / 数据到达都可能），
+     * 只在 apply 时读一次会漏；hook 住 setter 才能覆盖它后续的替换。
+     */
+    private fun hookSpanSizeLookupSetter(module: XposedModule) {
+        if (spanSetterHooked) return
+        if (!resolveSpanTypesQuietly()) return
+        val setter = spanSetter ?: return
+        runCatching {
+            module.hook(setter).intercept { chain ->
+                val grid = chain.thisObject
+                val lookup = chain.args.getOrNull(0)
+                val result = chain.proceed()
+                if (grid != null && lookup != null) lookupGrids[lookup] = grid
+                result
+            }
+            spanSetterHooked = true
+            log(module, "span lookup setter hooked ${setter.name}")
+        }.onFailure { logWarn(module, "span lookup setter hook failed: ${it.message}") }
+    }
 
     /**
      * 计算应用面板的目标宽度：4 格 × 单格宽度 + 两侧留白，
@@ -1022,7 +1122,15 @@ object SidebarColumnsHook : BaseHook() {
     }
 
     /** 应用面板固定 4 列：内外屏一致，不再提供列数设置。 */
-    private fun desiredAllAppsColumns(view: View): Int = 4
+    private fun desiredAllAppsColumns(view: View): Int = ALL_APPS_PANEL_COLUMNS
+
+    /**
+     * 面板实际列数，供 SpanSizeLookup 侧裁剪 span 用。
+     *
+     * 只有「全部应用面板」会被改成 [ALL_APPS_PANEL_COLUMNS] 列，宿主 SidebarShortcut
+     * 的跨列 hook 命中同样的面板 lookup，必须以同一列数为上限，否则 layoutChunk 抛越界。
+     */
+    internal fun allAppsColumns(): Int = ALL_APPS_PANEL_COLUMNS
 
     /**
      * 目标列数。两列优先，自动展开是否生效由 SidebarDefaultExpandHook 判断。

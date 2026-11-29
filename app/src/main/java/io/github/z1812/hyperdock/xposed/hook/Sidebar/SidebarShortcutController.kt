@@ -326,22 +326,21 @@ internal object SidebarShortcutController {
                         ?: return@intercept chain.proceed()
                     // 记下当前 lookup 实例，列表变化时要靠它清 span 索引缓存。
                     if (activeSpanLookup !== chain.thisObject) activeSpanLookup = chain.thisObject
+                    // 命中的 lookup 全部来自 com.miui.dock.allapps（见 findSpanSizeMethods），
+                    // 即「全部应用面板」自己的 SpanSizeLookup。面板被钉成固定列数，而宿主
+                    // 仍按原生列数（本机 5）返回「标题/分割线占满整行」，原样透传会在滚动
+                    // layoutChunk 时抛 ItemAtPositionRequiresMoreSpans，整个侧边栏闪退。
+                    // 上限取该 lookup 所属 grid 的真实 spanCount（未登记时退到面板列数），
+                    // 满行就取这个上限，其余一律单格。
+                    val live = (SidebarColumnsHook.panelSpanCount(chain.thisObject)
+                        ?: SidebarColumnsHook.allAppsColumns()).coerceAtLeast(1)
+                    fun clamp(span: Int?): Int = (span ?: 1).coerceIn(1, live)
                     val displayed = activeAdapterModels
-                    fun fullLineSpan(): Int {
-                        val limit = displayed.size.coerceAtMost(64)
-                        for (candidate in 0 until limit) {
-                            val span = chain.proceed(arrayOf<Any?>(candidate)) as? Int ?: continue
-                            if (span > 1) return span
-                        }
-                        return 1
-                    }
                     if (position in displayed.indices) {
                         val item = displayed[position]
                         val wholeLine = item.javaClass == titleModelType ||
                             dividerModel?.javaClass == item.javaClass
-                        return@intercept if (wholeLine) {
-                            fullLineSpan()
-                        } else 1
+                        return@intercept if (wholeLine) live else 1
                     }
                     val officialCount = officialItemCount
                     val tail = injectedTail
@@ -349,19 +348,19 @@ internal object SidebarShortcutController {
                         val item = tail[position - officialCount]
                         val wholeLine = item.javaClass == titleModelType ||
                             dividerModel?.javaClass == item.javaClass
-                        return@intercept if (wholeLine) {
-                            fullLineSpan()
-                        } else 1
+                        return@intercept if (wholeLine) live else 1
                     }
-                    if (stateFlowSynchronized) return@intercept chain.proceed()
+                    if (stateFlowSynchronized) {
+                        return@intercept clamp(chain.proceed() as? Int)
+                    }
                     val prefix = injectedPrefixSize
-                    val headSpan = chain.proceed(arrayOf<Any?>(0)) as? Int ?: 1
+                    val headSpan = clamp(chain.proceed(arrayOf<Any?>(0)) as? Int)
                     when {
-                        prefix <= 0 -> chain.proceed()
-                        headSpan <= 1 -> chain.proceed()
+                        prefix <= 0 -> clamp(chain.proceed() as? Int)
+                        headSpan <= 1 -> clamp(chain.proceed() as? Int)
                         position == 0 -> headSpan
                         position < prefix -> 1
-                        else -> chain.proceed(arrayOf<Any?>(position - prefix))
+                        else -> clamp(chain.proceed(arrayOf<Any?>(position - prefix)) as? Int)
                     }
                 }
             } catch (t: Throwable) {

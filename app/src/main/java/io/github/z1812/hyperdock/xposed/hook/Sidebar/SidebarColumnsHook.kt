@@ -1111,6 +1111,38 @@ object SidebarColumnsHook : BaseHook() {
     internal fun allAppsRecycler(): View? =
         allAppsTargets.firstOrNull { it.isAttachedToWindow && it.visibility == View.VISIBLE }
 
+    /**
+     * 把「全部应用」面板滚到指定位置。
+     *
+     * 模块与宿主用的是两个 ClassLoader，直接引用 RecyclerView 类型会走到
+     * `as? RecyclerView` 的类型不匹配（本 Hook 其余地方也都用反射），因此这里
+     * 用宿主实例上的方法反射调用：先 `scrollToPosition`，失败再试
+     * `scrollToPositionWithOffset`。
+     */
+    internal fun scrollPanelTo(position: Int) {
+        if (position <= 0) return
+        val recycler = allAppsRecycler() ?: return
+        recycler.post {
+            val scrolled = runCatching {
+                recycler.javaClass
+                    .getMethod("scrollToPosition", Integer.TYPE)
+                    .invoke(recycler, position)
+                true
+            }.getOrDefault(false)
+            if (scrolled) return@post
+            val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull() ?: return@post
+            runCatching {
+                lm.javaClass.methods
+                    .firstOrNull { method ->
+                        method.name.startsWith("scrollToPositionWithOffset") &&
+                            method.parameterCount == 2 &&
+                            method.parameterTypes.all { it == Integer.TYPE }
+                    }
+                    ?.invoke(lm, position, 0)
+            }
+        }
+    }
+
     /** 列表实际已应用的列数，宽度尚未就绪时不能把目标两列当作已生效。 */
     internal fun currentColumns(recycler: View): Int = appliedColumns[recycler] ?: 1
 

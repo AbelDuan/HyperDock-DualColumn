@@ -1052,6 +1052,8 @@ internal object SidebarShortcutController {
             logNow("inject order=${SidebarSectionConfig.order()} size=${result.size} " +
                 "appsStart=$appsStart ordered=${ordered.size} quick=${quickFunctions.size} " +
                 "nativeQuick=${nativeQuickFunctions.size}")
+            logNow("inject head=${result.take(18).joinToString("|") { it.javaClass.simpleName }}")
+            logNow("inject appsHead=${nativeAllApps.take(8).joinToString("|") { it.javaClass.simpleName + ":" + packageNameOf(it, emptySet()) }}")
             // 不延迟：紧跟着宿主的列表提交设置落位，避免先画一帧顶部。
             scheduleScrollToApps()
         }

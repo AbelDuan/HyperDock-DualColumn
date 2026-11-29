@@ -1940,7 +1940,9 @@ internal object SidebarShortcutController {
      * 首屏直接是最近应用，上方那段快捷方式需要自己上滑才看到。
      */
     private fun scheduleScrollToApps() {
-        val recycler = SidebarColumnsHook.allAppsRecycler() ?: return
+        // allAppsRecycler() 暴露成 View，这里按 Panel 的 RecyclerView 使用。
+        val recycler = SidebarColumnsHook.allAppsRecycler()
+            as? androidx.recyclerview.widget.RecyclerView ?: return
         recycler.post {
             val position = appsSectionStart
             if (position <= 0) {

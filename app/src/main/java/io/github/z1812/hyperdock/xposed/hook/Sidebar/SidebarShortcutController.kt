@@ -2041,6 +2041,14 @@ internal object SidebarShortcutController {
             Log.e(TAG, "click dispatch model has no QuickInfo: ${model.javaClass.name}")
             return false
         }
+        // 只有模块自己注入的条目才接管点击。
+        //
+        // 注入项与宿主原生「快捷功能」共用同一个 ShortcutHolder 类，而 launchById 对任何
+        // id（含空串）都会走 QS bridge 并返回 true。以前这里不判前缀，结果：
+        //   - 编辑态点「快捷功能」角上的 + → 被吞掉，原生不执行 → 加不进去；
+        //   - 非编辑态点原生磁贴 → 走我们的桥而不是宿主实现。
+        // 原生条目一律原样放行，交还宿主处理。
+        if (!quickInfoId(quickInfo).startsWith(ID_PREFIX)) return false
         val context = runCatching {
             (shortcutIconViewField?.get(holder) as? ImageView)?.context
         }.getOrNull() ?: appContext() ?: return false

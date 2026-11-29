@@ -1147,7 +1147,7 @@ object SidebarColumnsHook : BaseHook() {
         if (position <= 0) return
         val recycler = allAppsRecycler()
         if (recycler == null) {
-            if (attempt < 8) {
+            if (attempt < 4) {
                 allAppsTargets.firstOrNull()?.postDelayed({ scrollPanelTo(position, attempt + 1) }, 120L)
                     ?: android.os.Handler(android.os.Looper.getMainLooper())
                         .postDelayed({ scrollPanelTo(position, attempt + 1) }, 150L)
@@ -1186,8 +1186,8 @@ object SidebarColumnsHook : BaseHook() {
                 }
             }
             // 宿主提交数据后常会自己滚回顶部，用「首可见位置」校验后补滚。
-            if (attempt < 8) {
-                handler.postDelayed({ scrollPanelTo(position, attempt + 1) }, 160L)
+            if (attempt < 4) {
+                handler.postDelayed({ scrollPanelTo(position, attempt + 1) }, 120L)
             }
         }
     }

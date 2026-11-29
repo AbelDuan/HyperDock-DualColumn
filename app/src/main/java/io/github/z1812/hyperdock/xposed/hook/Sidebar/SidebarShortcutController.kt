@@ -1041,7 +1041,8 @@ internal object SidebarShortcutController {
         if (scrollToAppsPending) {
             logNow("inject result size=${result.size} appsStart=$appsStart " +
                 "head=${result.take(14).joinToString(",") { it.javaClass.simpleName }}")
-            iconHandler.postDelayed({ scheduleScrollToApps() }, 60L)
+            // 不延迟：紧跟着宿主的列表提交设置落位，避免先画一帧顶部。
+            scheduleScrollToApps()
         }
         if (ordered.isNotEmpty() && created == 0) {
             log(module, "shortcut models unavailable: requested=${ordered.size} quickInfoFields=${quickInfoStringFields.size}")
@@ -1925,19 +1926,15 @@ internal object SidebarShortcutController {
      */
     internal fun notifySidebarOpened() {
         scrollToAppsPending = true
-        // 面板缓存命中时宿主不会重新提交列表，[inject] 不会再跑一次；
-        // 这里给一次延迟兜底，等原生展开动画把列表挂上来后再定位。
+        // 关键：在面板展开这一帧就请求落位。scrollToPositionWithOffset 只是登记位置，
+        // 下一次 layout 才生效——只要赶在首帧之前调用，用户看不到「先顶部再跳」。
+        // 之前的 600ms 兜底正是那种跳动的来源。
+        val position = resolveAppsSectionStart()
+        if (position > 0) SidebarColumnsHook.scrollPanelTo(position)
+        // 数据可能还没提交（首次展开），补一次复查；已到位时内部会直接返回。
         iconHandler.postDelayed({
-            if (!scrollToAppsPending) return@postDelayed
-            scheduleScrollToApps()
-            // 兜底只尝试一次，避免标记长期挂着。
-            iconHandler.postDelayed({
-                if (scrollToAppsPending) {
-                    logNow("scrollToApps give up start=${resolveAppsSectionStart()}")
-                    scrollToAppsPending = false
-                }
-            }, 900L)
-        }, 600L)
+            if (scrollToAppsPending) scheduleScrollToApps()
+        }, 260L)
     }
 
     /**

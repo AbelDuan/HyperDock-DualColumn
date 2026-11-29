@@ -1937,8 +1937,8 @@ internal object SidebarShortcutController {
      * 首屏直接是最近应用，上方那段快捷方式需要自己上滑才看到。
      */
     private fun scheduleScrollToApps() {
-        val position = appsSectionStart
-        logNow("scrollToApps requested start=$position pending=$scrollToAppsPending")
+        val position = resolveAppsSectionStart()
+        logNow("scrollToApps requested start=$position raw=$appsSectionStart pending=$scrollToAppsPending")
         // 宿主先提交一版「还没分组」的列表（此时应用段就在 0 位，没有可滚的目标），
         // 真正的分组列表是随后的第二次提交。这里不清标记，等那一次再定位；
         // 否则第一次打开面板永远停在顶部（快捷功能那一段）。
@@ -1946,6 +1946,30 @@ internal object SidebarShortcutController {
         // 跨 ClassLoader 不能直接引用 RecyclerView，滚动由 ColumnsHook 反射执行。
         SidebarColumnsHook.scrollPanelTo(position)
         scrollToAppsPending = false
+    }
+
+    /**
+     * 应用段起点：优先用注入时记下的下标，回落为「列表里第一个真正的应用条目」。
+     *
+     * 宿主先提交一版不含分组标题的列表时 [appsSectionStart] 会是 0；缓存命中时也可能
+     * 停留在旧值。按模型类型重新扫一遍更稳：第一个带包名、且不是注入项的位置就是
+     * 应用段首项（也就是最近使用/多任务应用）。
+     */
+    private fun resolveAppsSectionStart(): Int {
+        if (appsSectionStart > 0) return appsSectionStart
+        val models = activeAdapterModels
+        if (models.isEmpty()) return appsSectionStart
+        val injectedTitles = this.injectedTitles
+        for (index in models.indices) {
+            val item = models[index]
+            if (item in injectedTitles) continue
+            if (isInjectedShortcut(item) || isInjectedTitle(item)) continue
+            if (isDividerModel(item)) continue
+            if (titleModelType?.isInstance(item) == true) continue
+            val pkg = packageNameOf(item, emptySet()).orEmpty()
+            if (pkg.isNotBlank()) return index
+        }
+        return appsSectionStart
     }
 
     private fun logNow(message: String) {

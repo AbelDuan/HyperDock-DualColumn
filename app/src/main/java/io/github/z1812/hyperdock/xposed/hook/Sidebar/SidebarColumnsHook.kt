@@ -1141,13 +1141,19 @@ object SidebarColumnsHook : BaseHook() {
         if (position <= 0) return
         val recycler = allAppsRecycler()
         if (recycler == null) {
-            if (attempt < 6) {
+            if (attempt < 8) {
                 allAppsTargets.firstOrNull()?.postDelayed({ scrollPanelTo(position, attempt + 1) }, 120L)
+                    ?: android.os.Handler(android.os.Looper.getMainLooper())
+                        .postDelayed({ scrollPanelTo(position, attempt + 1) }, 150L)
             }
             return
         }
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post {
+            if (firstVisiblePosition(recycler) >= position - 1) {
+                // 已经在目标位置（或更下面），不再打断。
+                return@post
+            }
             val scrolled = runCatching {
                 recycler.javaClass
                     .getMethod("scrollToPosition", Integer.TYPE)
@@ -1166,11 +1172,30 @@ object SidebarColumnsHook : BaseHook() {
                         ?.invoke(lm, position, 0)
                 }
             }
-            // 列表还没填内容时滚动会被数据提交覆盖，前几轮补一次。
-            if (attempt < 3) {
+            // 宿主提交数据后常会自己滚回顶部，用「首可见位置」校验后补滚。
+            if (attempt < 8) {
                 handler.postDelayed({ scrollPanelTo(position, attempt + 1) }, 160L)
             }
         }
+    }
+
+    /** 列表首个可见项位置；取不到返回 -1。全部应用面板由 LinearLayoutManager 派生。 */
+    private fun firstVisiblePosition(recycler: View): Int {
+        val lm = runCatching { getLayoutManagerMethod?.invoke(recycler) }.getOrNull() ?: return -1
+        runCatching {
+            lm.javaClass.methods
+                .firstOrNull { it.name.startsWith("findFirstVisibleItemPosition") && it.parameterCount == 0 }
+                ?.apply { isAccessible = true }
+                ?.invoke(lm) as? Int
+        }.getOrNull()?.let { return it }
+        val group = recycler as? ViewGroup ?: return -1
+        if (group.childCount == 0) return -1
+        val child = group.getChildAt(0) ?: return -1
+        return runCatching {
+            recycler.javaClass
+                .getMethod("getChildAdapterPosition", View::class.java)
+                .invoke(recycler, child) as? Int
+        }.getOrNull() ?: -1
     }
 
     /** 列表实际已应用的列数，宽度尚未就绪时不能把目标两列当作已生效。 */

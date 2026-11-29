@@ -320,7 +320,9 @@ object SidebarDefaultExpandHook : BaseHook() {
                 val visibility = chain.args.firstOrNull() as? Int ?: View.GONE
                 val result = chain.proceed()
                 val self = chain.thisObject
-                if (visibility == View.VISIBLE && self is View) {
+                // 若宿主没有覆写该方法，命中的会是 View 基类方法，thisObject 可能是任意 View；
+                // 只有 TurboLayout 自己才当作侧边栏滑出信号。
+                if (visibility == View.VISIBLE && self is View && turbo.isInstance(self)) {
                     SidebarShortcutController.notifySidebarOpened()
                     if (autoExpandEnabled() && !SidebarColumnsHook.isAllAppsPanelOpen()) {
                         // 等宿主把面板容器与列表挂上来再展开。

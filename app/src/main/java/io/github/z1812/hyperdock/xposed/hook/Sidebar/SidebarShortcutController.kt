@@ -982,11 +982,6 @@ internal object SidebarShortcutController {
             .filter { it.isNotBlank() }
         val ordered = SidebarShortcutCatalog.orderIds(added, customOrder)
         val dividerIndex = filtered.indexOfFirst { isDividerModel(it) }
-        // 诊断：编辑态识别依赖列表结构，宿主在编辑态会换一份列表，
-        // 这里把输入特征打出来，便于确认「编辑态点 + 无效」时 inject 是否误注入。
-        log(module, "inject in=${original.size} apps=${appsSource.size} quick=${quickSource.size} " +
-            "divider=$dividerIndex editing=$editing sync=$stateFlowSynchronized " +
-            "cache=${cachedNativeModels?.size ?: -1}")
         val nativeAllApps = sortByRecent(
             if (dividerIndex >= 0) filtered.take(dividerIndex) else filtered,
             rankedPackages,

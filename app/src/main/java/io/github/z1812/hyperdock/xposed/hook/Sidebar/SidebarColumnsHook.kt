@@ -1029,6 +1029,8 @@ object SidebarColumnsHook : BaseHook() {
             module.hook(method).intercept { chain ->
                 val selected = chain.args.firstOrNull() as? Boolean ?: return@intercept chain.proceed()
                 allAppsPanelOpen = selected
+                // 面板刚展开：等这次列表提交后把视图定位到最近应用那一段。
+                if (selected) SidebarShortcutController.notifySidebarOpened()
                 val self = chain.thisObject as? View
                 val result = chain.proceed()
                 if (self != null) {
@@ -1097,9 +1099,6 @@ object SidebarColumnsHook : BaseHook() {
         }
         if (!sizeOk) logWarn(module, "panel width not applied for columns=$columns")
         applyColumnCount(module, recycler, columns)
-        // dock 每次滑出都会走到这里（日志里每次开合都有一组 panel size 记录），
-        // 用它作为「侧边栏已出现」的信号去触发默认展开与定位。
-        notifyDockShown(module, view)
         if (converge) {
             view.postDelayed({ apply(module, view, converge = false) }, CONVERGE_DELAY_MS)
         }
@@ -1109,23 +1108,6 @@ object SidebarColumnsHook : BaseHook() {
     internal fun boxPanelVisible(): Boolean = boxPanels.values.any {
         runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
     }
-
-    /** 从 dock 往上找 TurboLayout 实例，交给默认展开逻辑。 */
-    private fun notifyDockShown(module: XposedModule, dock: View) {
-        val turboType = turboClass ?: return
-        var parent: android.view.ViewParent? = dock.parent
-        var depth = 0
-        while (parent != null && depth++ < 8) {
-            if (turboType.isInstance(parent)) {
-                SidebarDefaultExpandHook.onDockShown(module, parent)
-                return
-            }
-            parent = (parent as? View)?.parent
-        }
-    }
-
-    /** 全部应用面板当前是否展开（原生「全部应用」图标的选中态）。 */
-    internal fun isAllAppsPanelOpen(): Boolean = allAppsPanelOpen
 
     /** 当前存活且已挂到窗口上的「全部应用」面板列表；展开后定位滚动要用它。 */
     internal fun allAppsRecycler(): View? =

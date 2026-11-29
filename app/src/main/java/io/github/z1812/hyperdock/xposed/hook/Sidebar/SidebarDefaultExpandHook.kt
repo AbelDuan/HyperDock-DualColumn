@@ -1,7 +1,6 @@
 package io.github.z1812.hyperdock.xposed.hook.Sidebar
 
 import android.app.Application
-import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import io.github.z1812.hyperdock.PrefKeys
@@ -16,7 +15,6 @@ import java.util.Collections
 import java.util.WeakHashMap
 import java.util.HashSet
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import org.luckypray.dexkit.DexKitBridge
 
 /**
@@ -69,12 +67,8 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookWrapperPreload(module, openMethod.parameterTypes[0])
         hookPanelReleaseWithDexKit(module, classLoader, openMethod.parameterTypes[0])
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
-        // 本机滑出侧边栏不会调用 d.D，TurboLayout 也没有可 hook 的可见性回调；
-        // 实际可靠的信号是「dock 完成一次布局」（见 SidebarColumnsHook.notifyDockShown），
-        // 由那边回调 [onDockShown]。
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
-            log(module, "open callback opening=$opening args=${chain.args.joinToString(",") { it?.javaClass?.simpleName ?: "null" }} autoExpand=${autoExpandEnabled()}")
             sidebarOpen.set(opening)
             if (opening && ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false)) {
                 chain.args.firstOrNull()?.let { findRootView(it)?.visibility = View.VISIBLE }
@@ -219,7 +213,6 @@ object SidebarDefaultExpandHook : BaseHook() {
             return
         }
         val target = turbo ?: return
-        log(module, "expand start dock=${target.javaClass.simpleName}")
         val dockLayout = findDockLayout(target)
         if (dockLayout == null) {
             logWarn(module, "expand skipped: dock layout not found")
@@ -286,71 +279,12 @@ object SidebarDefaultExpandHook : BaseHook() {
         silentAdd.set(!staggered)
         autoExpanding.set(true)
         try {
-            invokeExpansionCandidates(module, target)
+            invokeExpansionCandidates(target)
             setDockExpanded(dockLayout)
         } finally {
             autoExpanding.set(false)
             silentAdd.set(previous)
         }
-    }
-
-    /** 防抖：dock 一次滑出会连续触发多次 apply。 */
-    private val lastAutoExpandAt = AtomicLong(0L)
-
-    /**
-     * dock 完成一次布局 = 侧边栏已经滑出来。
-     *
-     * 本机实测打开路径不经过 d.D（原先挂 open 回调的地方），TurboLayout 也没有可
-     * hook 的可见性回调，所以改用这个信号：先通知注入侧准备定位到最近应用，
-     * 再按需触发默认展开。面板已经展开时只定位、不重复展开。
-     */
-    internal fun onDockShown(module: XposedModule, turbo: Any) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastAutoExpandAt.get() < 600L) return
-        lastAutoExpandAt.set(now)
-        SidebarShortcutController.notifySidebarOpened()
-        log(module, "dockShown autoExpand=${autoExpandEnabled()} panelOpen=${SidebarColumnsHook.isAllAppsPanelOpen()}")
-        if (!autoExpandEnabled() || SidebarColumnsHook.isAllAppsPanelOpen()) return
-        val view = turbo as? View ?: return
-        view.postDelayed({
-            // 优先走原生点击：它会完整跑一遍宿主自己的展开流程（含面板创建与挂载）。
-            // 直接反射调用展开方法在本机只创建了面板对象、没有挂到视图树上（详见
-            // expand candidates 日志：before=null after=w 但界面无变化），因此作为后备。
-            if (!clickAllAppsEntry(module, view)) {
-                expandAllApps(module, view)
-            }
-        }, 200L)
-    }
-
-    /**
-     * 点击侧边栏底部的「全部应用」入口。
-     *
-     * 该图标没有可匹配的 contentDescription（实测为空），但它是 dock 里位置最靠下的
-     * 可点击项：图标列表在其上方，四宫格按钮贴在底部。按「最靠下的可点击 View」
-     * 选中它再 performClick，即可走上宿主原生的展开流程。
-     */
-    private fun clickAllAppsEntry(module: XposedModule, root: View): Boolean {
-        val clickables = ArrayList<Pair<View, Int>>()
-        fun walk(view: View, depth: Int) {
-            if (depth > 6) return
-            if (view.isClickable && view.visibility == View.VISIBLE && view.width > 0 && view.height > 0) {
-                val location = IntArray(2)
-                view.getLocationOnScreen(location)
-                clickables.add(view to location[1])
-            }
-            if (view is ViewGroup) {
-                for (index in 0 until view.childCount) walk(view.getChildAt(index), depth + 1)
-            }
-        }
-        walk(root, 0)
-        val target = clickables.maxByOrNull { it.second }?.first
-        if (target == null) {
-            logWarn(module, "no clickable dock entry; falling back to native expand")
-            return false
-        }
-        val clicked = runCatching { target.performClick() }.getOrDefault(false)
-        log(module, "dock bottom entry ${target.javaClass.simpleName} ${target.width}x${target.height} clicked=$clicked")
-        return clicked
     }
 
     private fun findPanelField(target: Any): Field? {
@@ -382,18 +316,16 @@ object SidebarDefaultExpandHook : BaseHook() {
         panel.visibility = View.VISIBLE
     }
 
-    private fun invokeExpansionCandidates(module: XposedModule, target: Any) {
-        val method = findNativePanelExpandMethod(target.javaClass)
-        val panelField = findPanelField(target)
-        log(module, "expand candidates: method=${method?.name} panelField=${panelField?.name} " +
-            "panelCache=${ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false)}")
-        if (method == null || panelField == null) return
+    private fun invokeExpansionCandidates(target: Any) {
+        val methods = listOfNotNull(findNativePanelExpandMethod(target.javaClass))
+        val panelField = findPanelField(target) ?: return
         panelField.isAccessible = true
-        val before = runCatching { panelField.get(target) }.getOrNull()
-        val thrown = runCatching { method.isAccessible = true; method.invoke(target) }.exceptionOrNull()
-        val after = runCatching { panelField.get(target) }.getOrNull()
-        log(module, "expand result before=${before?.javaClass?.simpleName} after=${after?.javaClass?.simpleName} " +
-            "err=${thrown?.javaClass?.simpleName}:${thrown?.message}")
+        for (method in methods) {
+            val before = runCatching { panelField.get(target) }.getOrNull()
+            runCatching { method.isAccessible = true; method.invoke(target) }
+            val after = runCatching { panelField.get(target) }.getOrNull()
+            if (after != null && after !== before) return
+        }
     }
 
     /** 根据面板构造调用定位原生全部应用展开入口。 */

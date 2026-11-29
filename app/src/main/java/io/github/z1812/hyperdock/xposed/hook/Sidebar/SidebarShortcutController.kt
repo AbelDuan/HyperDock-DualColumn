@@ -1039,8 +1039,9 @@ internal object SidebarShortcutController {
         activeAdapterModels = result
         appsSectionStart = appsStart
         if (scrollToAppsPending) {
-            logNow("inject result size=${result.size} appsStart=$appsStart " +
-                "head=${result.take(14).joinToString(",") { it.javaClass.simpleName }}")
+            logNow("inject order=${SidebarSectionConfig.order()} size=${result.size} " +
+                "appsStart=$appsStart ordered=${ordered.size} quick=${quickFunctions.size} " +
+                "nativeQuick=${nativeQuickFunctions.size}")
             // 不延迟：紧跟着宿主的列表提交设置落位，避免先画一帧顶部。
             scheduleScrollToApps()
         }

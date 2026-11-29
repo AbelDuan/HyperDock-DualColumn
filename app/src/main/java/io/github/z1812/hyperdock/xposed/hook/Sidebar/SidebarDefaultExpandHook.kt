@@ -286,7 +286,7 @@ object SidebarDefaultExpandHook : BaseHook() {
         silentAdd.set(!staggered)
         autoExpanding.set(true)
         try {
-            invokeExpansionCandidates(target)
+            invokeExpansionCandidates(module, target)
             setDockExpanded(dockLayout)
         } finally {
             autoExpanding.set(false)
@@ -343,16 +343,18 @@ object SidebarDefaultExpandHook : BaseHook() {
         panel.visibility = View.VISIBLE
     }
 
-    private fun invokeExpansionCandidates(target: Any) {
-        val methods = listOfNotNull(findNativePanelExpandMethod(target.javaClass))
-        val panelField = findPanelField(target) ?: return
+    private fun invokeExpansionCandidates(module: XposedModule, target: Any) {
+        val method = findNativePanelExpandMethod(target.javaClass)
+        val panelField = findPanelField(target)
+        log(module, "expand candidates: method=${method?.name} panelField=${panelField?.name} " +
+            "panelCache=${ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false)}")
+        if (method == null || panelField == null) return
         panelField.isAccessible = true
-        for (method in methods) {
-            val before = runCatching { panelField.get(target) }.getOrNull()
-            runCatching { method.isAccessible = true; method.invoke(target) }
-            val after = runCatching { panelField.get(target) }.getOrNull()
-            if (after != null && after !== before) return
-        }
+        val before = runCatching { panelField.get(target) }.getOrNull()
+        val thrown = runCatching { method.isAccessible = true; method.invoke(target) }.exceptionOrNull()
+        val after = runCatching { panelField.get(target) }.getOrNull()
+        log(module, "expand result before=${before?.javaClass?.simpleName} after=${after?.javaClass?.simpleName} " +
+            "err=${thrown?.javaClass?.simpleName}:${thrown?.message}")
     }
 
     /** 根据面板构造调用定位原生全部应用展开入口。 */

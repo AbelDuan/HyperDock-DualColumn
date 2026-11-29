@@ -1938,6 +1938,7 @@ internal object SidebarShortcutController {
      */
     private fun scheduleScrollToApps() {
         val position = appsSectionStart
+        logNow("scrollToApps requested start=$position pending=$scrollToAppsPending")
         // 宿主先提交一版「还没分组」的列表（此时应用段就在 0 位，没有可滚的目标），
         // 真正的分组列表是随后的第二次提交。这里不清标记，等那一次再定位；
         // 否则第一次打开面板永远停在顶部（快捷功能那一段）。

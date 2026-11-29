@@ -1049,11 +1049,6 @@ internal object SidebarShortcutController {
         activeAdapterModels = result
         appsSectionStart = appsStart
         if (scrollToAppsPending) {
-            logNow("inject order=${SidebarSectionConfig.order()} size=${result.size} " +
-                "appsStart=$appsStart ordered=${ordered.size} quick=${quickFunctions.size} " +
-                "nativeQuick=${nativeQuickFunctions.size}")
-            logNow("inject head=${result.take(18).joinToString("|") { it.javaClass.simpleName }}")
-            logNow("inject appsHead=${nativeAllApps.take(8).joinToString("|") { it.javaClass.simpleName + ":" + packageNameOf(it, emptySet()) }}")
             // 不延迟：紧跟着宿主的列表提交设置落位，避免先画一帧顶部。
             scheduleScrollToApps()
         }
@@ -1974,7 +1969,6 @@ internal object SidebarShortcutController {
         // 没有注入标题说明还没分组：保留标记，等下一次提交再定位。
         val grouped = activeAdapterModels.any { isInjectedTitle(it) }
         val position = resolveAppsSectionStart()
-        logNow("scrollToApps grouped=$grouped start=$position raw=$appsSectionStart pending=$scrollToAppsPending")
         if (!grouped) return
         if (position <= 0) {
             scrollToAppsPending = false

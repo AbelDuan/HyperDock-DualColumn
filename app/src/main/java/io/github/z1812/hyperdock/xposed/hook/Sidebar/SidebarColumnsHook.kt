@@ -1157,9 +1157,6 @@ object SidebarColumnsHook : BaseHook() {
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         handler.post {
             val firstVisible = firstVisiblePosition(recycler)
-            logNow("scrollPanel target=$position attempt=$attempt first=$firstVisible " +
-                "children=${(recycler as? ViewGroup)?.childCount ?: -1} " +
-                "size=${recycler.width}x${recycler.height} cls=${recycler.javaClass.simpleName}")
             if (firstVisible >= position - 1) {
                 // 已经在目标位置（或更下面），不再打断。
                 return@post
@@ -1190,10 +1187,6 @@ object SidebarColumnsHook : BaseHook() {
                 handler.postDelayed({ scrollPanelTo(position, attempt + 1) }, 120L)
             }
         }
-    }
-
-    private fun logNow(message: String) {
-        ConfigManager.module()?.let { log(it, message) }
     }
 
     /** 列表首个可见项位置；取不到返回 -1。全部应用面板由 LinearLayoutManager 派生。 */

@@ -1038,7 +1038,11 @@ internal object SidebarShortcutController {
         injectedTail = result.filter { it !in filtered }
         activeAdapterModels = result
         appsSectionStart = appsStart
-        if (scrollToAppsPending) iconHandler.postDelayed({ scheduleScrollToApps() }, 60L)
+        if (scrollToAppsPending) {
+            logNow("inject result size=${result.size} appsStart=$appsStart " +
+                "head=${result.take(14).joinToString(",") { it.javaClass.simpleName }}")
+            iconHandler.postDelayed({ scheduleScrollToApps() }, 60L)
+        }
         if (ordered.isNotEmpty() && created == 0) {
             log(module, "shortcut models unavailable: requested=${ordered.size} quickInfoFields=${quickInfoStringFields.size}")
         }
@@ -1976,6 +1980,9 @@ internal object SidebarShortcutController {
             if (isInjectedShortcut(item) || isInjectedTitle(item)) continue
             if (isDividerModel(item)) continue
             if (titleModelType?.isInstance(item) == true) continue
+            // 原生「快捷功能」条目同样带 packageName（录音机/钱包等），必须跳过，
+            // 否则会把它当成应用段的第一个应用。
+            if (looksLikeQuickFunction(item)) continue
             val pkg = packageNameOf(item, emptySet()).orEmpty()
             if (pkg.isNotBlank()) return index
         }

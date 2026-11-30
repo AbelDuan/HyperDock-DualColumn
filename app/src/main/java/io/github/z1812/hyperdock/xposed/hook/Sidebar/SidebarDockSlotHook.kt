@@ -457,7 +457,7 @@ object SidebarDockSlotHook : BaseHook() {
                     module,
                     "submit raw=${raw.size} stripped=${raw.size - list.size} out=${injected.size} " +
                         "slot=${injected.indexOfFirst { it === slotItem }} id=${SidebarQuickSlotConfig.current()} " +
-                        "blacklist=${blacklistSize()}",
+                        "blacklist=${blacklistSize()} hiddenApps=$lastBlacklistDropped",
                 )
                 runCatching { chain.proceed(arrayOf<Any?>(injected, flag)) }
                     .getOrElse { chain.proceed() }
@@ -633,20 +633,23 @@ object SidebarDockSlotHook : BaseHook() {
         } else emptySet()
         if (existing == null && blacklist.isEmpty()) return list
         var out: ArrayList<Any>? = null
+        var hidden = 0
         for (index in list.indices) {
             val item = list[index]
-            val drop = (existing != null && item === existing) ||
-                (blacklist.isNotEmpty() && isBlacklistedApp(item, blacklist))
-            if (!drop) {
+            val dropSlot = existing != null && item === existing
+            val dropApp = !dropSlot && blacklist.isNotEmpty() && isBlacklistedApp(item, blacklist)
+            if (!dropSlot && !dropApp) {
                 out?.add(item)
                 continue
             }
+            if (dropApp) hidden++
             // 第一次命中才复制，没命中就原样返回（保持实例相同）。
             if (out == null) {
                 out = ArrayList(list.size)
                 for (keep in 0 until index) out.add(list[keep])
             }
         }
+        lastBlacklistDropped = hidden
         return out ?: list
     }
 
@@ -691,6 +694,9 @@ object SidebarDockSlotHook : BaseHook() {
     private fun blacklistToken(): Int =
         if (!SidebarAppFilter.enabled() || SidebarAppFilter.whitelist()) 0
         else SidebarAppFilter.selected().hashCode()
+
+    /** 最近一次 strip 因黑名单剔除的条目数（日志用，便于确认过滤真的生效）。 */
+    @Volatile private var lastBlacklistDropped = 0
 
     /** 生效中的黑名单条数，只用于日志。 */
     private fun blacklistSize(): Int =

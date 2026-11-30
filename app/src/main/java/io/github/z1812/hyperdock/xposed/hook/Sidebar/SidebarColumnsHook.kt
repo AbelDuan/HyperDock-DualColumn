@@ -1112,8 +1112,10 @@ object SidebarColumnsHook : BaseHook() {
             view.postDelayed({ apply(module, view, converge = false) }, CONVERGE_DELAY_MS)
         }
         // 布局完成后再测一次容量：面板高度是 WRAP_CONTENT，能放几行完全由屏幕
-        // 和宿主给的上限决定，只能量，不能按 dp 猜。
+        // 和宿主给的上限决定，只能量，不能按 dp 猜。展开动画约 300ms，因此
+        // 600ms 后再量一次 —— 第二次才是稳定值（第一次常常 listH=0）。
         view.post { logCapacity(module, view, recycler, columns) }
+        view.postDelayed({ logCapacity(module, view, recycler, columns) }, 600L)
     }
 
     /**
@@ -1142,10 +1144,14 @@ object SidebarColumnsHook : BaseHook() {
         val panelHeight = dock.height
         val rowsInList = if (listHeight > 0) listHeight / row else 0
         val rowsInPanel = if (panelHeight > 0) panelHeight / row else 0
+        val metrics = dock.resources?.displayMetrics
+        val parentHeight = (dock.parent as? View)?.height ?: 0
+        val children = (recycler as? ViewGroup)?.childCount ?: 0
         log(
             module,
             "capacity columns=$columns row=${row}px listH=${listHeight}px panelH=${panelHeight}px " +
-                "screenH=${dock.resources?.displayMetrics?.heightPixels} " +
+                "parentH=$parentHeight children=$children " +
+                "screen=${metrics?.widthPixels}x${metrics?.heightPixels} " +
                 "rows=list:$rowsInList panel:$rowsInPanel " +
                 "items≈max(list,panel)×columns=${maxOf(rowsInList, rowsInPanel) * columns}",
         )

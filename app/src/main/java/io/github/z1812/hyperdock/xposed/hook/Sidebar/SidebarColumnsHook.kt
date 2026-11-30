@@ -53,7 +53,7 @@ object SidebarColumnsHook : BaseHook() {
 
     const val PREF_ENABLED = PrefKeys.SIDEBAR_TWO_COLUMNS
 
-    /** 默认列数（`auto`）：两列。1 表示保持原生单列。 */
+    /** 两列模式下的列数；1 表示保持原生。 */
     private const val COLUMN_COUNT = 2
 
     /**

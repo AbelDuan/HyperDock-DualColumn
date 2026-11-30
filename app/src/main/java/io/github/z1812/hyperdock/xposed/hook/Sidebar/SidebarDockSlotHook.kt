@@ -323,11 +323,25 @@ object SidebarDockSlotHook : BaseHook() {
         lastInjected = emptyList()
         // 开关/选中的图标变了：用最近一次原生列表重新提交一次，
         // 触发 DiffUtil 重算（自造条目永远"不相同"，必然重新绑定）。
+        //
+        // 必须从**宿主原始列表**重跑 strip：名单（黑名单）也是配置的一部分，
+        // 直接提交上一次的 nativeList 只能处理"图标变了"，拉黑/取消拉黑不会生效。
         val adapter = adapterInstance ?: return
         val method = submitMethod ?: return
-        val list = nativeList
-        if (list.isEmpty()) return
-        runCatching { method.isAccessible = true; method.invoke(adapter, list, true) }
+        val module = ConfigManager.module() ?: return
+        val raw = lastSubmittedRaw.ifEmpty { nativeList }
+        if (raw.isEmpty()) return
+        val stripped = strip(raw)
+        nativeList = stripped
+        lastStripped = stripped
+        lastSlotId = SidebarQuickSlotConfig.current()
+        lastTwoColumns = twoColumnsEnabled()
+        lastBlacklistToken = blacklistToken()
+        val injected = inject(module, stripped)
+        lastInjected = injected
+        SidebarDockState.displayList = injected
+        log(module, "config change resubmit raw=${raw.size} out=${injected.size} blacklist=${blacklistSize()}")
+        runCatching { method.isAccessible = true; method.invoke(adapter, injected, true) }
     }
 
     // ── adapter ───────────────────────────────────────────────────────────────
@@ -399,12 +413,17 @@ object SidebarDockSlotHook : BaseHook() {
                     raw.filterNotNull().groupingBy { it.javaClass.simpleName }.eachCount() +
                     (if (added.isEmpty()) "" else " added=" + added.map { it.javaClass.simpleName }))
                 val id = SidebarQuickSlotConfig.current()
+                // 名单本身也可能变（用户在设置里勾/取消一个应用）：把「生效中的黑名单」
+                // 也编进快速路径的条件，名单一变就退回完整流程重滤一次，否则宿主的
+                // echo 提交会把旧列表原样放行，表现为「刚拉黑的应用还挂在侧边栏」。
+                val token = blacklistToken()
                 // 宿主把它上次拿到的列表（就是我们注入过的那份）**原样**传回来了。
                 // 这时必须直接放行：再走一遍 strip→inject 就会造出一个内容相同、
                 // 实例不同的新列表，宿主拿回去又会再传一次 —— 形成每秒一次的往复，
                 // 槽位被反复 remove/insert，图标就跟着一闪一闪。
                 if (raw === lastInjected && lastInjected.isNotEmpty() &&
-                    id == lastSlotId && lastTwoColumns == twoColumnsEnabled()
+                    id == lastSlotId && lastTwoColumns == twoColumnsEnabled() &&
+                    token == lastBlacklistToken
                 ) {
                     SidebarDockState.displayList = lastInjected
                     log(module, "submit echo (raw=${raw.size}); pass through")
@@ -420,7 +439,8 @@ object SidebarDockSlotHook : BaseHook() {
                 // ListAdapter 的"同一实例直接返回"短路就失效，于是每秒都要跑一遍
                 // DiffUtil 并重绑槽位（表现为图标忽有忽无）。内容相同就复用旧实例。
                 if (sameList(lastStripped, list) && lastSlotId == id &&
-                    lastTwoColumns == twoColumnsEnabled() && lastInjected.isNotEmpty()
+                    lastTwoColumns == twoColumnsEnabled() && lastInjected.isNotEmpty() &&
+                    token == lastBlacklistToken
                 ) {
                     SidebarDockState.displayList = lastInjected
                     log(module, "submit unchanged (raw=${raw.size}); reuse previous instance")
@@ -429,13 +449,15 @@ object SidebarDockSlotHook : BaseHook() {
                 lastStripped = list
                 lastSlotId = id
                 lastTwoColumns = twoColumnsEnabled()
+                lastBlacklistToken = token
                 val injected = inject(module, list)
                 lastInjected = injected
                 SidebarDockState.displayList = injected
                 log(
                     module,
                     "submit raw=${raw.size} stripped=${raw.size - list.size} out=${injected.size} " +
-                        "slot=${injected.indexOfFirst { it === slotItem }} id=${SidebarQuickSlotConfig.current()}",
+                        "slot=${injected.indexOfFirst { it === slotItem }} id=${SidebarQuickSlotConfig.current()} " +
+                        "blacklist=${blacklistSize()}",
                 )
                 runCatching { chain.proceed(arrayOf<Any?>(injected, flag)) }
                     .getOrElse { chain.proceed() }
@@ -594,10 +616,47 @@ object SidebarDockSlotHook : BaseHook() {
         return true
     }
 
+    /**
+     * 交回宿主之前把列表「洗干净」：剔掉上轮注入的槽位条目，以及黑名单里的应用。
+     *
+     * 黑名单过滤放在这里，是因为侧边栏本体（这一串图标）在宿主自己手里 ——
+     * 原生列表里有什么就画什么，模块不改这一层的话，用户拉黑的应用照样出现在
+     * 侧边栏最显眼的位置（「全部应用」面板里藏住了，侧边栏本体没藏）。
+     *
+     * 宿主每次刷新都会重新提交**它自己那份**原始列表，所以每次都要重滤一遍；
+     * 过滤后内容不变时返回同一实例，让上层「列表没变就复用」的短路继续生效。
+     */
     private fun strip(list: List<Any>): List<Any> {
-        val existing = slotItem ?: return list
-        if (list.none { it === existing }) return list
-        return ArrayList<Any>(list.filter { it !== existing })
+        val existing = slotItem
+        val blacklist = if (SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist()) {
+            SidebarAppFilter.selected()
+        } else emptySet()
+        if (existing == null && blacklist.isEmpty()) return list
+        var out: ArrayList<Any>? = null
+        for (index in list.indices) {
+            val item = list[index]
+            val drop = (existing != null && item === existing) ||
+                (blacklist.isNotEmpty() && isBlacklistedApp(item, blacklist))
+            if (!drop) {
+                out?.add(item)
+                continue
+            }
+            // 第一次命中才复制，没命中就原样返回（保持实例相同）。
+            if (out == null) {
+                out = ArrayList(list.size)
+                for (keep in 0 until index) out.add(list[keep])
+            }
+        }
+        return out ?: list
+    }
+
+    /** 该条目是否是黑名单里的应用（速记/分割线/槽位没有包名，永远不算）。 */
+    private fun isBlacklistedApp(item: Any, blacklist: Set<String>): Boolean {
+        if (item === slotItem) return false
+        if (item.javaClass == SidebarDockState.shorthandClass) return false
+        if (item.javaClass == SidebarDockState.dividerClass) return false
+        val pkg = SidebarAppFilter.packageOf(item, blacklist) ?: return false
+        return pkg in blacklist
     }
 
     /**
@@ -625,11 +684,28 @@ object SidebarDockSlotHook : BaseHook() {
     @Volatile private var lastSlotId: String = ""
     @Volatile private var lastSubmittedRaw: List<Any> = emptyList()
     @Volatile private var lastTwoColumns = false
+    /** 上次注入时生效的黑名单指纹；变化时禁用「列表没变就复用」的短路。 */
+    @Volatile private var lastBlacklistToken = 0
+
+    /** 当前生效的黑名单指纹：名单关闭/白名单模式下恒为 0。 */
+    private fun blacklistToken(): Int =
+        if (!SidebarAppFilter.enabled() || SidebarAppFilter.whitelist()) 0
+        else SidebarAppFilter.selected().hashCode()
+
+    /** 生效中的黑名单条数，只用于日志。 */
+    private fun blacklistSize(): Int =
+        if (!SidebarAppFilter.enabled() || SidebarAppFilter.whitelist()) 0
+        else SidebarAppFilter.selected().size
 
     private fun inject(module: XposedModule, list: List<Any>): List<Any> {
         SidebarDockState.slotItem = null
         val id = SidebarQuickSlotConfig.current()
         if (id.isBlank() || !twoColumnsEnabled()) return list
+        // 槽位放的就是被拉黑的应用时不留这一格（否则侧边栏里它换个位置又出现了）。
+        if (SidebarAppFilter.blacklisted(SidebarAppFilter.packageOfId(id))) {
+            log(module, "slot skipped: $id is blacklisted")
+            return list
+        }
         val shorthand = SidebarDockState.shorthandClass ?: return list
         val shorthandIndex = list.indexOfFirst { it.javaClass == shorthand }
         // 没有速记就没有「速记旁」的槽位，不能默认插到第一格。
@@ -644,10 +720,11 @@ object SidebarDockSlotHook : BaseHook() {
         return out
     }
 
+    /** 侧边栏是否至少两列（槽位只在多列时才有「速记旁」的位置）。 */
     private fun twoColumnsEnabled(): Boolean {
         if (isLandscape()) return false
         if (!ConfigManager.getBoolean(PrefKeys.SIDEBAR_TWO_COLUMNS, false)) return false
-        return true
+        return SidebarColumnsHook.effectiveDockColumns(appContext) >= 2
     }
 
     private fun resolveItemMethods(shorthand: Class<*>, module: XposedModule) {

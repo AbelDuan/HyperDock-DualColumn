@@ -27,6 +27,19 @@ object PrefKeys {
     const val SIDEBAR_STAGGERED_EXPAND = "sidebar_staggered_expand"
     /** 侧边栏两列。开启时由 Hook 暂停 [SIDEBAR_EXPAND_ALL_APPS]，保留其配置值。 */
     const val SIDEBAR_TWO_COLUMNS = "sidebar_two_columns"
+    /**
+     * 侧边栏本体列数，取值见 [DOCK_COLUMN_MODES]：
+     * `auto`（= 两列开关的 2 列）/ `1` / `2` / `3`。
+     *
+     * 实际生效列数还会被可用宽度压住（见 `SidebarColumnsHook.resolveDockColumns`）：
+     * 外屏只有约 425dp 宽，三列（192dp）会盖住一半屏幕，因此按「面板不超过屏宽
+     * 40%」自动降到能放下的列数。
+     */
+    const val SIDEBAR_DOCK_COLUMNS = "sidebar_dock_columns"
+
+    /** [SIDEBAR_DOCK_COLUMNS] 的合法取值，顺序与设置页下拉项一致。 */
+    val DOCK_COLUMN_MODES = listOf(DOCK_COLUMNS_AUTO, "1", "2", "3")
+    const val DOCK_COLUMNS_AUTO = "auto"
     /** 展开后的“全部应用”面板列数；0=跟随系统，3..6=自定义。 */
     const val ALL_APPS_PANEL_COLUMNS_INNER = "all_apps_panel_columns_inner"
     const val ALL_APPS_PANEL_COLUMNS_OUTER = "all_apps_panel_columns_outer"
@@ -108,6 +121,7 @@ object PrefKeys {
         SIDEBAR_PANEL_CACHE,
         SIDEBAR_STAGGERED_EXPAND,
         SIDEBAR_TWO_COLUMNS,
+        SIDEBAR_DOCK_COLUMNS,
         ALL_APPS_PANEL_COLUMNS_INNER,
         ALL_APPS_PANEL_COLUMNS_OUTER,
         SIDEBAR_QUICK_SLOT,
@@ -133,6 +147,7 @@ object PrefKeys {
         SIDEBAR_PANEL_CACHE,
         SIDEBAR_STAGGERED_EXPAND,
         SIDEBAR_TWO_COLUMNS,
+        SIDEBAR_DOCK_COLUMNS,
         ALL_APPS_PANEL_COLUMNS_INNER,
         ALL_APPS_PANEL_COLUMNS_OUTER,
         SIDEBAR_QUICK_SLOT,

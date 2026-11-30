@@ -53,8 +53,17 @@ object SidebarColumnsHook : BaseHook() {
 
     const val PREF_ENABLED = PrefKeys.SIDEBAR_TWO_COLUMNS
 
-    /** 两列模式下的列数；1 表示保持原生。 */
+    /** 默认列数（`auto`）：两列。1 表示保持原生单列。 */
     private const val COLUMN_COUNT = 2
+
+    /**
+     * 面板宽度占屏宽的上限。
+     *
+     * 列数由用户配置（1–3），但侧边栏是浮在屏幕边缘的窄条：外屏只有约 425dp 宽，
+     * 三列（48dp×3 + 12dp×4）要占 192dp，等于盖掉一半屏幕。这里按「不超过屏宽
+     * 40%」把配置值压回落得下的列数，避免用户选了三列之后连应用都点不到。
+     */
+    private const val PANEL_WIDTH_RATIO_LIMIT = 0.4f
 
     /**
      * 全部应用面板的列数。
@@ -730,7 +739,7 @@ object SidebarColumnsHook : BaseHook() {
                 if (dockClass?.isInstance(child) == true) dockWidth = maxOf(dockWidth, child.width)
             }
         }
-        if (dockWidth <= 0) dockWidth = targetWidth(context, COLUMN_COUNT)
+        if (dockWidth <= 0) dockWidth = targetWidth(context, resolveDockColumns(context))
         val limit = parentWidth - dockWidth - gap * 2
         return if (limit > 0) minOf(wanted, limit) else wanted
     }
@@ -1102,6 +1111,44 @@ object SidebarColumnsHook : BaseHook() {
         if (converge) {
             view.postDelayed({ apply(module, view, converge = false) }, CONVERGE_DELAY_MS)
         }
+        // 布局完成后再测一次容量：面板高度是 WRAP_CONTENT，能放几行完全由屏幕
+        // 和宿主给的上限决定，只能量，不能按 dp 猜。
+        view.post { logCapacity(module, view, recycler, columns) }
+    }
+
+    /**
+     * 容量自检：把「面板/列表实际高度 ÷ 单行高度」算成可见行数写进日志。
+     *
+     * 侧边栏列表高度是 WRAP_CONTENT（见 [applyListHeight]），行数上限来自屏幕可用
+     * 高度；用户问「到底能放几个应用」时，这个日志就是实测答案。
+     * 单行高度优先量第一个子 View（最准），量不到时按 dock_item_edge + padding 估。
+     */
+    private fun logCapacity(module: XposedModule, dock: View, recycler: View?, columns: Int) {
+        val density = dock.resources?.displayMetrics?.density?.takeIf { it > 0f } ?: return
+        val rowFromChild = (recycler as? ViewGroup)?.let { group ->
+            var best = 0
+            for (index in 0 until group.childCount) {
+                best = maxOf(best, group.getChildAt(index)?.height ?: 0)
+            }
+            best
+        } ?: 0
+        val row = rowFromChild.takeIf { it > 0 } ?: run {
+            val edge = dimension(dock.context, "dock_item_edge", FALLBACK_ITEM_EDGE_DP)
+            val padding = dimension(dock.context, "dock_item_padding", FALLBACK_ITEM_PADDING_DP)
+            ((edge + padding) * density).roundToInt()
+        }
+        if (row <= 0) return
+        val listHeight = recycler?.height ?: 0
+        val panelHeight = dock.height
+        val rowsInList = if (listHeight > 0) listHeight / row else 0
+        val rowsInPanel = if (panelHeight > 0) panelHeight / row else 0
+        log(
+            module,
+            "capacity columns=$columns row=${row}px listH=${listHeight}px panelH=${panelHeight}px " +
+                "screenH=${dock.resources?.displayMetrics?.heightPixels} " +
+                "rows=list:$rowsInList panel:$rowsInPanel " +
+                "items≈max(list,panel)×columns=${maxOf(rowsInList, rowsInPanel) * columns}",
+        )
     }
 
     /** 当前是否存在可见的工具箱面板（音频/视频/会议/游戏等功能调整）。 */
@@ -1234,6 +1281,13 @@ object SidebarColumnsHook : BaseHook() {
     internal fun allAppsColumns(): Int = ALL_APPS_PANEL_COLUMNS
 
     /**
+     * 当前生效的侧边栏列数（含宽度收口），给 dock 注入侧判断「速记旁那一格」
+     * 是否还有位置用：列数回到 1 时槽位没有半个格子可占。
+     */
+    internal fun effectiveDockColumns(context: Context?): Int =
+        if (!ConfigManager.getBoolean(PREF_ENABLED, false)) 1 else resolveDockColumns(context)
+
+    /**
      * 目标列数。两列优先，自动展开是否生效由 SidebarDefaultExpandHook 判断。
      *
      * 两处让位都只发生在竖屏：
@@ -1246,7 +1300,26 @@ object SidebarColumnsHook : BaseHook() {
         // dock 缩短、收起时又变宽，表现为双列间歇失效/来回闪烁。
         if (!landscape && hasBoxPanel(dock)) return 1
         if (!ConfigManager.getBoolean(PREF_ENABLED, false)) return 1
-        return COLUMN_COUNT
+        return resolveDockColumns(dock.context)
+    }
+
+    /**
+     * 用户配置的列数，按可用宽度收口。
+     *
+     * `auto` = 默认两列；`1`/`2`/`3` 为明确指定。超出屏宽 40% 时逐列降级 ——
+     * 宁可少一列，也不要把侧边栏糊满半个屏幕。
+     */
+    private fun resolveDockColumns(context: Context?): Int {
+        val configured = ConfigManager.getString(PrefKeys.SIDEBAR_DOCK_COLUMNS, PrefKeys.DOCK_COLUMNS_AUTO)
+            .toIntOrNull() ?: COLUMN_COUNT
+        val wanted = configured.coerceIn(1, 3)
+        val ctx = context ?: return wanted
+        val metrics = ctx.resources?.displayMetrics ?: return wanted
+        val density = metrics.density.takeIf { it > 0f } ?: return wanted
+        val limit = (metrics.widthPixels * PANEL_WIDTH_RATIO_LIMIT).roundToInt()
+        var columns = wanted
+        while (columns > 1 && targetWidth(ctx, columns) > limit) columns--
+        return columns
     }
 
     /**
@@ -1517,7 +1590,7 @@ object SidebarColumnsHook : BaseHook() {
      */
     private fun applyPanelSize(module: XposedModule, dock: View, recycler: View?, columns: Int): Boolean {
         val context = dock.context ?: return false
-        val wide = targetWidth(context, COLUMN_COUNT)
+        val wide = targetWidth(context, columns)
         val base = nativeWidthOf(dock, wide)
         val dockParams = dock.layoutParams
         if (base <= 0 || wide <= 0 || dockParams == null) return false
@@ -1776,7 +1849,7 @@ object SidebarColumnsHook : BaseHook() {
      * 尚不可用）时就把两列塞进单列宽的面板，就是「旋转后第一次呼出挤成一团」。
      */
     private fun canWiden(dock: View): Boolean {
-        val wide = dock.context?.let { targetWidth(it, COLUMN_COUNT) } ?: 0
+        val wide = dock.context?.let { targetWidth(it, desiredColumns(dock)) } ?: 0
         if (wide <= 0) return false
         if (dock.layoutParams == null) return false
         return nativeWidthOf(dock, wide) > 0

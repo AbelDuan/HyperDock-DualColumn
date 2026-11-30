@@ -285,6 +285,15 @@ internal object SidebarShortcutController {
                                 invalidateSpanCache()
                                 return@intercept result
                             }
+                            // 搜索/置顶这类旁路列表也要过黑名单：面板主列表藏住了，
+                            // 搜一下又被搜出来，同样算「没藏住」。这里只删命中项，
+                            // 不注入任何东西。编辑态一律放行（改列表会让编辑当场取消）。
+                            if (!SidebarEditGuard.active) {
+                                val filtered = dropBlacklistedApps(list)
+                                if (filtered !== list) {
+                                    return@intercept chain.proceed(arrayOf<Any?>(filtered))
+                                }
+                            }
                         } else {
                             // The main content flow emits C5724g0.c.b, not a raw
                             // List. SpanSizeLookup unwraps that object through its
@@ -316,6 +325,9 @@ internal object SidebarShortcutController {
                         val result = chain.proceed(arrayOf<Any?>(injected))
                         invalidateSpanCache()
                         result
+                    } else if (!SidebarEditGuard.active) {
+                        val filtered = dropBlacklistedApps(original)
+                        if (filtered !== original) chain.proceed(arrayOf<Any?>(filtered)) else chain.proceed()
                     } else {
                         chain.proceed()
                     }
@@ -981,8 +993,17 @@ internal object SidebarShortcutController {
             filteredApps
         }
         cachedNativeModels = source.toList()
+        // 注入的条目也过一次黑名单：快速启动/快捷方式指向某个应用时，那个应用被
+        // 拉黑后条目一并收起（否则面板里仍有一个图标点进去就是被隐藏的应用）。
+        fun hideByBlacklist(ids: List<String>): List<String> {
+            val visible = ids.filterNot { SidebarAppFilter.blacklisted(SidebarAppFilter.packageOfId(it)) }
+            if (visible.size != ids.size) {
+                log(module, "blacklist hidden injected=${ids.size - visible.size}/${ids.size}")
+            }
+            return visible
+        }
         val quickFunctions = if (SidebarSectionConfig.enabled(CUSTOM_QUICK_ACTIONS, PrefKeys.QUICK_FUNCTIONS_ENABLED)) {
-            SidebarQuickLaunchConfig.ids()
+            hideByBlacklist(SidebarQuickLaunchConfig.ids())
         } else emptyList()
         val added = if (SidebarSectionConfig.enabled(CUSTOM_SHORTCUTS, PrefKeys.SHORTCUTS_ENABLED)) {
             ConfigManager.getStringSet(PrefKeys.SHORTCUTS_ADDED, emptySet())
@@ -990,7 +1011,7 @@ internal object SidebarShortcutController {
         val customOrder = ConfigManager.getString(PrefKeys.SHORTCUTS_ORDER, "")
             .split(',')
             .filter { it.isNotBlank() }
-        val ordered = SidebarShortcutCatalog.orderIds(added, customOrder)
+        val ordered = hideByBlacklist(SidebarShortcutCatalog.orderIds(added, customOrder))
         val dividerIndex = filtered.indexOfFirst { isDividerModel(it) }
         val nativeAllApps = sortByRecent(
             if (dividerIndex >= 0) filtered.take(dividerIndex) else filtered,
@@ -1170,17 +1191,18 @@ internal object SidebarShortcutController {
 
     /**
      * 黑名单模式下可额外隐藏系统应用；白名单模式忽略该开关。
-     * [bypassPackages] 是排序模式选出的最近应用，它们不受任何名单/系统过滤影响。
-     * 其它标题、快捷方式保持不变。系统应用标记同时认 FLAG_SYSTEM 与
-     * FLAG_UPDATED_SYSTEM_APP（预装应用升级后仍算系统应用）。
+     * [bypassPackages] 是排序模式选出的最近应用，它们不受**白名单/系统应用**过滤影响。
+     * 黑名单是例外：明确点名不要的应用，最近用得多也不重新塞回来 ——
+     * 那是「隐藏不掉」最典型的来源。其它标题、快捷方式保持不变。系统应用标记同时认
+     * FLAG_SYSTEM 与 FLAG_UPDATED_SYSTEM_APP（预装应用升级后仍算系统应用）。
      */
     private fun filterCustomApps(
         original: List<Any>,
         bypassPackages: Set<String> = emptySet(),
     ): List<Any> {
-        if (!ConfigManager.getBoolean(PrefKeys.ALL_APPS_CUSTOM_ENABLED, false)) return original
-        val selected = ConfigManager.getStringSet(PrefKeys.ALL_APPS_CUSTOM_PACKAGES, emptySet())
-        val whitelist = ConfigManager.getString(PrefKeys.ALL_APPS_CUSTOM_MODE, "blacklist") == "whitelist"
+        if (!SidebarAppFilter.enabled()) return original
+        val selected = SidebarAppFilter.selected()
+        val whitelist = SidebarAppFilter.whitelist()
         val hideSystem = !whitelist && !ConfigManager.getBoolean(PrefKeys.ALL_APPS_SHOW_SYSTEM, true)
         val systemFlags = android.content.pm.ApplicationInfo.FLAG_SYSTEM or
             android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
@@ -1195,6 +1217,8 @@ internal object SidebarShortcutController {
             val pkg = packageNameOf(item, selected)
             when {
                 pkg.isNullOrEmpty() -> true
+                // 黑名单先判：最近应用置顶不再豁免，否则「刚用过的应用」永远藏不住。
+                !whitelist && pkg in selected -> false
                 pkg in bypassPackages -> true
                 hideSystem && isSystemPackage(pkg) -> false
                 whitelist -> pkg in selected
@@ -1203,36 +1227,38 @@ internal object SidebarShortcutController {
         }
     }
 
-    private fun packageNameOf(item: Any, selected: Set<String>): String? {
-        val hierarchy = generateSequence(item.javaClass as Class<*>?) { it.superclass }.toList()
-        // AllApps 列表同时包含原生快捷功能/标题。快捷功能通常暴露
-        // getQuickInfo()，不能把其中的 action、uri 或组件字符串误判为包名。
-        if (hierarchy.any { it.name.contains("Shortcut") || it.name.contains("Title") } ||
-            hierarchy.flatMap { it.declaredMethods.asSequence() }
-                .any { it.name == "getQuickInfo" && it.parameterCount == 0 }
-        ) return null
-        val methods = hierarchy.asSequence()
-            .flatMap { it.declaredMethods.asSequence() }
-        val methodValue = methods.firstNotNullOfOrNull { method ->
-            if (method.parameterCount != 0 || method.returnType != String::class.java) return@firstNotNullOfOrNull null
-            runCatching {
-                method.isAccessible = true
-                val value = method.invoke(item) as? String
-                value?.takeIf { it in selected || (it.contains('.') && it.length >= 6) }
-            }.getOrNull()
+    /**
+     * 把列表里的黑名单应用剔掉，其余原样保留；没有命中时返回原实例。
+     *
+     * 用于「不是全部应用主列表、但同样会渲染应用」的旁路列表（搜索结果、
+     * 置顶/最近列表、编辑候选）。只做删除，不注入、不改顺序，命中之外零影响。
+     */
+    private fun dropBlacklistedApps(list: List<Any>): List<Any> {
+        if (list.isEmpty()) return list
+        val blacklist = if (SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist()) {
+            SidebarAppFilter.selected()
+        } else emptySet()
+        if (blacklist.isEmpty()) return list
+        var out: ArrayList<Any>? = null
+        for (index in list.indices) {
+            val item = list[index]
+            val pkg = SidebarAppFilter.packageOf(item, blacklist)
+            val drop = pkg != null && pkg in blacklist
+            if (!drop) {
+                out?.add(item)
+                continue
+            }
+            if (out == null) {
+                out = ArrayList(list.size - 1)
+                for (keep in 0 until index) out.add(list[keep])
+            }
         }
-        if (methodValue != null) return methodValue
-        val fields = hierarchy.asSequence()
-            .flatMap { it.declaredFields.asSequence() }
-        return fields.firstNotNullOfOrNull { field ->
-            if (field.type != String::class.java) return@firstNotNullOfOrNull null
-            runCatching {
-                field.isAccessible = true
-                val value = field.get(item) as? String
-                value?.takeIf { it in selected || (it.contains('.') && it.length >= 6) }
-            }.getOrNull()
-        }
+        return out ?: list
     }
+
+    /** 模型上的包名，交 [SidebarAppFilter] 统一反射（dock 侧走同一份实现）。 */
+    private fun packageNameOf(item: Any, selected: Set<String>): String? =
+        SidebarAppFilter.packageOf(item, selected)
 
     private fun isDividerModel(item: Any): Boolean = dividerModel?.javaClass == item.javaClass
 

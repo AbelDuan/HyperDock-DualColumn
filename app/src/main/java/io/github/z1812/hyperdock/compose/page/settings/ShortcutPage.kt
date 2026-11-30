@@ -575,7 +575,8 @@ private fun ShortcutGrid(
         } else {
             0.dp
         }
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // 行间距比之前多 2dp，配合两行标题，行与行之间不再糊成一片。
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
             items.chunked(columns).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
                     row.forEach { item ->
@@ -627,14 +628,17 @@ private fun ShortcutCard(
                 ShortcutIcon(item, customIconUri, colorIcon)
             }
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         Text(
             text = name,
             modifier = Modifier.fillMaxWidth(),
             fontSize = MiuixTheme.textStyles.body2.fontSize,
+            lineHeight = MiuixTheme.textStyles.body2.lineHeight,
             color = MiuixTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
-            maxLines = 1,
+            // 自动换行：最多两行，超出才省略。原来锁死一行，长名字一律变「…」。
+            maxLines = 2,
+            softWrap = true,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -1036,8 +1040,15 @@ private const val MIN_VISIBLE_ALPHA = 64
 /** 即使图标画布很小，也至少需要这么多可见像素。 */
 private const val MIN_VISIBLE_PIXELS = 16
 
-private val ShortcutCardWidth = 64.dp
-private val ShortcutGridMinGap = 12.dp
+/**
+ * 卡片宽度：64dp 时一行挤下 9~10 个，磁贴名（尤其第三方 QS 磁贴那种长名字）
+ * 一个中文都放不下几个字，只能出省略号。76dp 换来一行少两个、每行多两个字。
+ * 与「快速启动」页的 QuickCardWidth 保持一致，两页视觉不打架。
+ */
+private val ShortcutCardWidth = 76.dp
+
+/** 列间最小间距：由它反算列数，剩余空间再均分给每一列，所以实际间距 ≥ 这个值。 */
+private val ShortcutGridMinGap = 16.dp
 private val ThirdPartyIconSize = 32.dp
 
 private const val KEY_SHORTCUTS_ENABLED = PrefKeys.SHORTCUTS_ENABLED

@@ -55,15 +55,6 @@ internal fun SidebarBehaviorPage(
     val quickSlotLabel = rememberQuickSlotLabel(prefs)
     val expandAllApps = rememberBooleanPreference(prefs, PrefKeys.SIDEBAR_EXPAND_ALL_APPS, true)
     val twoColumns = rememberBooleanPreference(prefs, PrefKeys.SIDEBAR_TWO_COLUMNS, false)
-    val dockColumns = rememberStringPreference(prefs, PrefKeys.SIDEBAR_DOCK_COLUMNS, PrefKeys.DOCK_COLUMNS_AUTO)
-    val dockColumnLabels = remember {
-        listOf(
-            PrefKeys.DOCK_COLUMNS_AUTO to R.string.sidebar_dock_columns_auto,
-            "1" to R.string.sidebar_dock_columns_1,
-            "2" to R.string.sidebar_dock_columns_2,
-            "3" to R.string.sidebar_dock_columns_3,
-        )
-    }
     val panelCache = rememberBooleanPreference(prefs, PrefKeys.SIDEBAR_PANEL_CACHE, false)
     val staggeredExpand = rememberBooleanPreference(prefs, PrefKeys.SIDEBAR_STAGGERED_EXPAND, false)
     val shortcutsEnabled = rememberBooleanPreference(prefs, PrefKeys.SHORTCUTS_ENABLED, false)
@@ -161,21 +152,6 @@ internal fun SidebarBehaviorPage(
                         summary = stringResource(R.string.sidebar_quick_slot_current, quickSlotLabel.value),
                         onClick = onOpenQuickSlot,
                     )
-                }
-                // 列数只对侧边栏本体（dock）生效；「全部应用」面板仍是固定 4 列。
-                AnimatedVisibility(visible = twoColumns.value) {
-                    PreferenceDropdown(
-                        title = stringResource(R.string.sidebar_dock_columns),
-                        summary = stringResource(R.string.sidebar_dock_columns_summary),
-                        icon = null,
-                        items = dockColumnLabels.map { stringResource(it.second) },
-                        selectedIndex = dockColumnLabels.indexOfFirst { it.first == dockColumns.value }
-                            .takeIf { it >= 0 } ?: 0,
-                    ) { index ->
-                        val next = dockColumnLabels.getOrNull(index)?.first ?: PrefKeys.DOCK_COLUMNS_AUTO
-                        dockColumns.value = next
-                        prefs.putString(PrefKeys.SIDEBAR_DOCK_COLUMNS, next)
-                    }
                 }
                 PreferenceSwitch(
                     stringResource(R.string.sidebar_expand_all_apps),

@@ -44,12 +44,6 @@
     <string name="sidebar_two_columns">侧边栏两列</string>
     <string name="sidebar_two_columns_summary">侧边栏应用图标以两列排布；竖屏下展开全部应用面板时自动缩回一列，横屏保持两列</string>
     <string name="sidebar_two_columns_conflict">侧边栏两列与自动展开冲突</string>
-    <string name="sidebar_dock_columns">侧边栏列数</string>
-    <string name="sidebar_dock_columns_summary">仅在「侧边栏两列」打开时生效。列数越多越占地方，超过屏宽 40% 会自动降一级</string>
-    <string name="sidebar_dock_columns_auto">自动（两列）</string>
-    <string name="sidebar_dock_columns_1">1 列</string>
-    <string name="sidebar_dock_columns_2">2 列</string>
-    <string name="sidebar_dock_columns_3">3 列（宽屏）</string>
     <string name="sidebar_quick_slot">速记旁的图标</string>
     <string name="sidebar_quick_slot_summary">未设置时速记单独占一行并居中</string>
     <string name="sidebar_quick_slot_none">未设置</string>
@@ -79,6 +73,8 @@
     <string name="search_apps">搜索应用</string>
 
     <string name="shortcuts">快捷方式</string>
+    <string name="shortcut_search">搜索快捷方式</string>
+    <string name="shortcut_search_empty">没有匹配的快捷方式</string>
     <string name="shortcuts_summary">在全部应用面板与侧边栏展示自定义快捷方式</string>
     <string name="sidebar_auto_close">点击后自动收起侧边栏</string>
     <string name="sidebar_auto_close_summary">选择哪些条目点击后自动收起侧边栏</string>

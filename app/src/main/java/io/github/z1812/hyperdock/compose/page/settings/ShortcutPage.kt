@@ -25,6 +25,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -86,6 +87,8 @@ import io.github.z1812.hyperdock.compose.data.rememberStringPreference
 import io.github.z1812.hyperdock.compose.data.rememberStringSetPreference
 import io.github.z1812.hyperdock.utils.IconNormalizer
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.InputField
+import top.yukonga.miuix.kmp.basic.SearchBar
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -173,6 +176,21 @@ internal fun ShortcutPage(
 
     fun effectiveName(item: ShortcutItem): String = customLabel(item.id) ?: item.name
 
+    // 搜索：磁贴目录动辄上百条（系统开关 + 各应用的第三方磁贴），分组一层层翻太慢。
+    // 命中范围取「显示名（含自定义名）/ 目录名 / 分组名 / id / 包名」，都是用户能看到的字。
+    var query by remember { mutableStateOf("") }
+    var searchExpanded by remember { mutableStateOf(false) }
+    val needle = query.trim().lowercase()
+    fun matchesQuery(item: ShortcutItem): Boolean {
+        if (needle.isEmpty()) return true
+        if (effectiveName(item).lowercase().contains(needle)) return true
+        if (item.name.lowercase().contains(needle)) return true
+        if (item.owner.lowercase().contains(needle)) return true
+        if (item.id.lowercase().contains(needle)) return true
+        val pkg = item.packageName ?: return false
+        return pkg.lowercase().contains(needle)
+    }
+
     // 已添加的显示顺序：order 里记录的在前，未记录的新增项按目录顺序追加。
     // 目录缓存可能变化，已添加的 id 即使不在当前目录里也要兜底解析出来，
     // 否则点击“添加”会闪一下又消失。
@@ -184,6 +202,14 @@ internal fun ShortcutPage(
         val known = recorded.mapNotNull { byResolved[it] }
         val rest = resolved.filter { it.id !in recorded }
         known + rest
+    }
+
+    // 过滤只在渲染层做，不动 added / order 这些配置：搜索结束时顺序、勾选状态都保持原样。
+    val visibleAdded = remember(orderedAdded, needle, customLabels.value) {
+        if (needle.isEmpty()) orderedAdded else orderedAdded.filter { matchesQuery(it) }
+    }
+    val visibleCatalog = remember(catalog, added.value, needle, customLabels.value) {
+        catalog.filter { it.id !in added.value && matchesQuery(it) }
     }
 
     fun saveOrder(next: List<String>) {
@@ -301,6 +327,35 @@ internal fun ShortcutPage(
     Box(modifier = Modifier.fillMaxSize()) {
         DetailPage(title = stringResource(R.string.shortcuts), onBack = onBack) {
             item {
+                SearchBar(
+                    inputField = {
+                        InputField(
+                            query = query,
+                            onQueryChange = { query = it },
+                            onSearch = {},
+                            expanded = searchExpanded,
+                            onExpandedChange = { searchExpanded = it },
+                            label = stringResource(R.string.shortcut_search),
+                        )
+                    },
+                    onExpandedChange = { searchExpanded = it },
+                    expanded = searchExpanded,
+                    outsideEndAction = {
+                        Text(
+                            text = stringResource(R.string.cancel),
+                            modifier = Modifier
+                                .padding(horizontal = 12.dp)
+                                .clickable(
+                                    interactionSource = null,
+                                    indication = null,
+                                ) { searchExpanded = false },
+                            color = MiuixTheme.colorScheme.primary,
+                        )
+                    },
+                ) {}
+            }
+            // 搜索中把开关/样式那一段收起来，屏幕直接给结果。
+            if (needle.isEmpty()) item {
                 SectionTitle(stringResource(R.string.shortcuts))
                 Card(modifier = Modifier.fillMaxWidth()) {
                     PreferenceSwitch(
@@ -362,20 +417,32 @@ internal fun ShortcutPage(
                 }
             }
 
-            item {
-                SectionTitle(stringResource(R.string.shortcuts_added))
-                ShortcutGrid(
-                    items = orderedAdded,
-                    customLabels = customLabels.value,
-                    customIcons = customIcons.value,
-                    colorIcons = colorIcons.value,
-                    onItemClick = { popupFor = it },
-                    hiddenIds = flights?.map { it.id }?.toSet() ?: emptySet(),
-                    onBounds = ::updateBounds,
-                )
+            if (visibleAdded.isNotEmpty()) {
+                item {
+                    SectionTitle(stringResource(R.string.shortcuts_added))
+                    ShortcutGrid(
+                        items = visibleAdded,
+                        customLabels = customLabels.value,
+                        customIcons = customIcons.value,
+                        colorIcons = colorIcons.value,
+                        onItemClick = { popupFor = it },
+                        hiddenIds = flights?.map { it.id }?.toSet() ?: emptySet(),
+                        onBounds = ::updateBounds,
+                    )
+                }
             }
 
-            catalog.filter { it.id !in added.value }
+            if (needle.isNotEmpty() && visibleAdded.isEmpty() && visibleCatalog.isEmpty()) {
+                item {
+                    Text(
+                        text = stringResource(R.string.shortcut_search_empty),
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    )
+                }
+            }
+
+            visibleCatalog
                 .groupBy { it.owner }
                 .forEach { (owner, items) ->
                     item(key = "not_added_$owner") {

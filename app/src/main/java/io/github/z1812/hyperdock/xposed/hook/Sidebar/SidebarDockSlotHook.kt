@@ -726,11 +726,10 @@ object SidebarDockSlotHook : BaseHook() {
         return out
     }
 
-    /** 侧边栏是否至少两列（槽位只在多列时才有「速记旁」的位置）。 */
     private fun twoColumnsEnabled(): Boolean {
         if (isLandscape()) return false
         if (!ConfigManager.getBoolean(PrefKeys.SIDEBAR_TWO_COLUMNS, false)) return false
-        return SidebarColumnsHook.effectiveDockColumns(appContext) >= 2
+        return true
     }
 
     private fun resolveItemMethods(shorthand: Class<*>, module: XposedModule) {

@@ -32,7 +32,7 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleReleaseFast --no-daemon \
-            -PappVersionName=1.2.2 -PappVersionCode=5 \
+            -PappVersionName=1.2.3 -PappVersionCode=6 \
             -PbuildTime=$(date -u +%Y%m%d%H%M%S)
       - uses: actions/upload-artifact@v4
         with:

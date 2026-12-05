@@ -177,6 +177,9 @@ object SidebarColumnsHook : BaseHook() {
     /** 当前是否横屏；横屏横向空间充足，不需要为 box 面板让位。 */
     @Volatile private var landscape = false
 
+    /** 上一次 box 面板列数决策，避免同一几何状态下重复打日志。 */
+    @Volatile private var boxColumnsDecision: String? = null
+
     /** SpanSizeLookup（`GridLayoutManager$c`）的默认实现，以及它的 `getSpanSize` 钩子状态。 */
     @Volatile private var spanLookupInstalled = false
     private val spanLookupColumns = Collections.synchronizedMap(WeakHashMap<Any, Int>())
@@ -335,7 +338,7 @@ object SidebarColumnsHook : BaseHook() {
                 // 旋转后第一次 setLayoutManager 不能拿上一次的旧值）。
                 refreshOrientation(self)
                 val dock = dockOf(self)
-                val wanted = desiredColumns(dock ?: self)
+                val wanted = desiredColumns(module, dock ?: self)
                 // 拿不到 dock、或宽度还落不下去时不能上两列：列表会被塞进
                 // 单列宽的面板里（旋转后第一次呼出最常见的就是这个）。
                 // 这里放原生走完，apply() 的收敛会把宽度落稳后再切两列。
@@ -933,11 +936,28 @@ object SidebarColumnsHook : BaseHook() {
                         } ?: return@runCatching
                         val isNew = boxPanels.put(self, WeakReference(box))?.get() !== box
                         if (isNew) {
-                            log(
-                                module,
-                                "box panel ${box.javaClass.simpleName} via ${method.name}(); fallback=" +
-                                    if (landscape) "none(landscape)" else "single column"
-                            )
+                            log(module, "box panel ${box.javaClass.simpleName} via ${method.name}()")
+                            // box 刚 addView 时还没量过宽度，先按「放得下」走两列；
+                            // 首次布局完成后按最终几何重新决策一次（窄屏才回退单列）。
+                            box.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                                override fun onLayoutChange(
+                                    view: View,
+                                    left: Int,
+                                    top: Int,
+                                    right: Int,
+                                    bottom: Int,
+                                    oldLeft: Int,
+                                    oldTop: Int,
+                                    oldRight: Int,
+                                    oldBottom: Int,
+                                ) {
+                                    if (view.width <= 0) return
+                                    view.removeOnLayoutChangeListener(this)
+                                    runCatching {
+                                        dockLayoutOf(self, turbo)?.let { apply(module, it, converge = false) }
+                                    }
+                                }
+                            })
                         }
                         dockLayoutOf(self, turbo)?.let { apply(module, it, converge = true) }
                     }.onFailure { logWarn(module, "box panel apply failed: ${it.message}") }
@@ -948,18 +968,55 @@ object SidebarColumnsHook : BaseHook() {
         log(module, "box panel hooks installed load=${loadBox != null} add=${addBox != null}")
     }
 
-    private fun hasBoxPanel(dock: View): Boolean {
-        val turbo = turboOf(dock) ?: return false
-        val box = boxPanels[turbo]?.get() ?: return false
+    /** 当前可见的工具箱面板（音频/视频/会议/游戏等功能调整）；没有可见面板时返回 null。 */
+    private fun visibleBoxPanel(dock: View): View? {
+        val turbo = turboOf(dock) ?: return null
+        val box = boxPanels[turbo]?.get() ?: return null
         var current: View? = box
         while (current != null) {
             if (!current.isAttachedToWindow || current.visibility != View.VISIBLE ||
                 current.windowVisibility != View.VISIBLE || current.alpha <= 0.01f
-            ) return false
-            if (current === turbo) return box.isShown
+            ) return null
+            if (current === turbo) return box
             current = current.parent as? View
         }
-        return false
+        return null
+    }
+
+    /**
+     * 两列的 dock 是否仍放得下当前可见的 box 面板。
+     *
+     * TurboLayout 把 box 贴在 dock 右边（`addRule(RIGHT_OF, dockLayout)`），dock 加宽
+     * 多少，box 就整体右移多少；box 自身宽度写死（视频工具箱
+     * `vtb_pannel_width_new` = 289dp、游戏工具箱 `gb_gamebox_width_*`），不会跟着收缩。
+     * 因此判据不是「有没有 box」，而是「按 [columns] 列的宽度预测的 box 右边缘会不会
+     * 超出 TurboLayout」。外屏比内屏窄，这条只能按实测宽度算，不能写死。
+     *
+     * 宽度还没量到（box 刚 addView、dock 还没 layout）时返回 true：先按两列走，
+     * box 布局完成后 [hookBoxPanel] 里的二次检查会按最终几何再收敛一次。
+     */
+    private fun boxFitsWithColumns(dock: View, box: View, columns: Int): Boolean {
+        val container = turboOf(dock) ?: return true
+        val context = dock.context ?: return true
+        val target = targetWidth(context, columns)
+        if (target <= 0 || dock.width <= 0 || box.width <= 0) return true
+        val boxLocation = IntArray(2).also { box.getLocationInWindow(it) }
+        val containerLocation = IntArray(2).also { container.getLocationInWindow(it) }
+        val available = container.width.takeIf { it > 0 }
+            ?: ((dock.resources?.displayMetrics?.widthPixels ?: return true) - containerLocation[0])
+        if (available <= 0) return true
+        val boxRight = boxLocation[0] - containerLocation[0] + box.width
+        // dock 当前可能还是单列：把 box 按「当前 dock 宽度 → 目标宽度」的位移预测一次。
+        val predictedRight = boxRight + (target - dock.width)
+        return predictedRight <= available
+    }
+
+    /** box 面板的列数决策只在结果变化时记一条，避免每次布局都刷日志。 */
+    private fun logBoxColumns(module: XposedModule, box: View, dock: View, columns: Int) {
+        val key = "columns=$columns dock=${dock.width} box=${box.width}"
+        if (boxColumnsDecision == key) return
+        boxColumnsDecision = key
+        log(module, "box panel ${box.javaClass.simpleName} $key")
     }
 
     /**
@@ -1089,7 +1146,7 @@ object SidebarColumnsHook : BaseHook() {
         // 注意宽度**无条件落一次**，不能只在 wanted > 1 时落：竖屏展开全部应用
         // 面板时 wanted 直接就是 1，只在两列分支落宽度的话 dock 会一直停在
         // 394px，表现为「图标回到单列、面板还是两列那么宽」。
-        val wanted = desiredColumns(view)
+        val wanted = desiredColumns(module, view)
         var columns = wanted
         var sizeOk = applyPanelSize(module, view, recycler, columns)
         if (wanted > 1 && !sizeOk) {
@@ -1278,18 +1335,26 @@ object SidebarColumnsHook : BaseHook() {
     internal fun allAppsColumns(): Int = ALL_APPS_PANEL_COLUMNS
 
     /**
-     * 目标列数。两列优先，自动展开是否生效由 SidebarDefaultExpandHook 判断。
+     * 目标列数：默认两列（由 [PREF_ENABLED] 开关控制）。
      *
-     * 两处让位都只发生在竖屏：
-     * - 全部应用面板展开（[allAppsPanelOpen]）：竖屏时 dock 加宽到 132dp 会挤压面板，
-     *   横屏横向空间充足，保持两列（用户明确要求）；
-     * - box 面板（游戏/视频工具箱）：自身宽度写死，横屏同样放得下。
+     * 唯一会让位的情况是竖屏下工具箱（box）面板与加宽后的 dock 横向放不下 ——
+     * 判据见 [boxFitsWithColumns]，按实测宽度算，不再「一出现工具箱就退回单列」。
+     * 横屏横向空间充足，保持两列。
      */
-    private fun desiredColumns(dock: View): Int {
+    private fun desiredColumns(module: XposedModule, dock: View): Int {
         // 全部应用面板展开时不再把侧边栏本体退回单列：那会造成展开瞬间
         // dock 缩短、收起时又变宽，表现为双列间歇失效/来回闪烁。
-        if (!landscape && hasBoxPanel(dock)) return 1
         if (!ConfigManager.getBoolean(PREF_ENABLED, false)) return 1
+        if (!landscape) {
+            // 工具箱（视频/游戏/音频）展开时不再一律退回单列：只要两列的 dock 没把
+            // box 挤出 TurboLayout 就保持两列（外屏 1168px 放得下，内屏更宽）。
+            val box = visibleBoxPanel(dock)
+            if (box != null) {
+                val fits = boxFitsWithColumns(dock, box, COLUMN_COUNT)
+                logBoxColumns(module, box, dock, if (fits) COLUMN_COUNT else 1)
+                if (!fits) return 1
+            }
+        }
         return COLUMN_COUNT
     }
 

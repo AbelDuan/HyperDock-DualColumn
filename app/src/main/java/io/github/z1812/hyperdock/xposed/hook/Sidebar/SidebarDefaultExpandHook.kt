@@ -44,6 +44,8 @@ object SidebarDefaultExpandHook : BaseHook() {
     private val autoExpanding = AtomicBoolean(false)
     private val sidebarOpen = AtomicBoolean(false)
     private val silentHookInstalled = AtomicBoolean(false)
+    /** 本次展开是否已经尝试过自动展开（NewDock 的 C(true) 会重复回调）。 */
+    private val expandAttempted = AtomicBoolean(false)
     private val retainedPanelFields = Collections.synchronizedMap(WeakHashMap<Class<*>, Field>())
     private val dockTypeAccessors = Collections.synchronizedMap(WeakHashMap<Class<*>, Pair<Field, Method>>())
 
@@ -67,10 +69,11 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookWrapperPreload(module, openMethod.parameterTypes[0])
         hookPanelReleaseWithDexKit(module, classLoader, openMethod.parameterTypes[0])
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
-        hookDockSignals(module, openMethod)
+        hookNewDockTransform(module, openMethod)
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
             sidebarOpen.set(opening)
+            if (!opening) expandAttempted.set(false)
             if (opening && ConfigManager.getBoolean(PrefKeys.SIDEBAR_PANEL_CACHE, false)) {
                 chain.args.firstOrNull()?.let { findRootView(it)?.visibility = View.VISIBLE }
             }
@@ -82,7 +85,7 @@ object SidebarDefaultExpandHook : BaseHook() {
                     ConfigManager.getBoolean(PREF_ENABLED, true) +
                     " toolbox=${SidebarColumnsHook.boxPanelVisible()}")
             }
-            if (opening && autoExpandEnabled()) {
+            if (opening && autoExpandEnabled() && expandAttempted.compareAndSet(false, true)) {
                 val wrapper = chain.args.firstOrNull() ?: return@intercept result
                 val panel = findPanelLayout(wrapper)
                 if (panel != null) {
@@ -103,38 +106,76 @@ object SidebarDefaultExpandHook : BaseHook() {
 
 
     /**
-     * 诊断：NewDock 的开合不是走上面那个 6 参静态入口（外屏实测 d.D 从未被调用），
-     * 先把同一个 wrapper 类里所有 `static void(wrapper, boolean, ...)` 打点，
-     * 确认开合到底触发哪一个、参数含义是什么。
+     * NewDock（外屏/新侧边栏）的开合入口。
+     *
+     * 实测外屏的侧边栏不走上面那个 6 参静态入口（`d.D` 从未被调用），而是走同一个
+     * wrapper 类里的 `static void(wrapper, boolean, Runnable, Runnable)`：true = 展开，
+     * false = 收起。这里把它作为「侧边栏已展开」的信号，用来触发自动展开全部应用；
+     * 没有工具箱面板时展开，有视频/游戏工具箱时保持原样。
      */
-    private fun hookDockSignals(module: XposedModule, openMethod: Method) {
+    private fun hookNewDockTransform(module: XposedModule, openMethod: Method) {
         val owner = openMethod.declaringClass
         val wrapperType = openMethod.parameterTypes[0]
-        val candidates = owner.declaredMethods.filter { method ->
-            Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&
-                method.parameterCount >= 2 && method.parameterTypes[0] == wrapperType &&
-                method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+        val transform = owner.declaredMethods.singleOrNull { method ->
+            Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE && method.parameterCount == 4 &&
+                method.parameterTypes[0] == wrapperType &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                Runnable::class.java.isAssignableFrom(method.parameterTypes[2]) &&
+                Runnable::class.java.isAssignableFrom(method.parameterTypes[3])
         }
-        candidates.forEach { method ->
-            runCatching {
-                method.isAccessible = true
-                module.hook(method).intercept { chain ->
-                    val result = chain.proceed()
-                    runCatching {
-                        val flag = chain.args.getOrNull(1) as? Boolean
-                        val root = chain.args.firstOrNull()?.let { findRootView(it) }
-                        log(
-                            module,
-                            "signal ${owner.simpleName}.${method.name}($flag) " +
-                                "shown=${root?.isShown} attached=${root?.isAttachedToWindow} " +
-                                "vis=${root?.visibility}",
-                        )
+        if (transform == null) {
+            logWarn(module, "NewDock transform entry unavailable; auto expand limited to legacy sidebar")
+            return
+        }
+        transform.isAccessible = true
+        runCatching {
+            module.hook(transform).intercept { chain ->
+                val result = chain.proceed()
+                runCatching {
+                    val opening = chain.args.getOrNull(1) as? Boolean ?: return@runCatching
+                    val wrapper = chain.args.firstOrNull() ?: return@runCatching
+                    if (!opening) {
+                        expandAttempted.set(false)
+                        sidebarOpen.set(false)
+                        return@runCatching
                     }
-                    result
+                    sidebarOpen.set(true)
+                    SidebarShortcutController.notifySidebarOpened()
+                    scheduleAutoExpand(module, wrapper)
                 }
-            }.onFailure { logWarn(module, "signal hook ${method.name} failed: ${it.message}") }
+                result
+            }
+        }.onFailure { logWarn(module, "NewDock transform hook failed: ${it.message}") }
+        log(module, "NewDock transform hooked: ${owner.simpleName}.${transform.name}")
+    }
+
+    /**
+     * 展开动画开始后，等面板完成这一帧布局再静默加入「全部应用」。
+     *
+     * C(true) 在动画开始时回调，此时面板可能还没创建/没量过尺寸；直接展开会让
+     * 宿主在随后的布局里把它覆盖掉。这里按 320ms 后重试（最多 3 次）。
+     */
+    private fun scheduleAutoExpand(module: XposedModule, wrapper: Any) {
+        if (!autoExpandEnabled()) {
+            log(module, "expand skipped: toolbox visible or disabled")
+            return
         }
-        log(module, "dock signals hooked: ${candidates.map { it.name }}")
+        if (!expandAttempted.compareAndSet(false, true)) return
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        var attempt = 0
+        val task = object : Runnable {
+            override fun run() {
+                if (!autoExpandEnabled()) return
+                val panel = findPanelLayout(wrapper)
+                if (panel == null) {
+                    if (attempt++ < 3) handler.postDelayed(this, 200L) else expandAttempted.set(false)
+                    return
+                }
+                preparePanelHooks(module, panel)
+                expandAllApps(module, panel)
+            }
+        }
+        handler.postDelayed(task, 320L)
     }
 
     private fun hookWrapperPreload(module: XposedModule, wrapperClass: Class<*>) {

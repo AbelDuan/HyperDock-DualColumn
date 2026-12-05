@@ -1212,9 +1212,29 @@ object SidebarColumnsHook : BaseHook() {
         )
     }
 
-    /** 当前是否存在可见的工具箱面板（音频/视频/会议/游戏等功能调整）。 */
-    internal fun boxPanelVisible(): Boolean = boxPanels.values.any {
-        runCatching { it.get()?.visibility == View.VISIBLE }.getOrDefault(false)
+    /**
+     * 当前是否存在可见的工具箱面板（音频/视频/会议/游戏等功能调整）。
+     *
+     * 必须按「真的挂在屏幕上」判断，不能只看 visibility：侧边栏收起后宿主的
+     * 面板缓存会把 box 留在内存里，visibility 仍是 VISIBLE，但窗口已经不可见。
+     * 只看 visibility 会让自动展开永远被这个残留面板挡住（外屏视频状态开过一次
+     * 工具箱之后，普通侧边栏就再也不自动展开全部应用）。
+     */
+    internal fun boxPanelVisible(): Boolean = boxPanels.values.any { ref ->
+        val box = ref.get() ?: return@any false
+        runCatching {
+            if (!box.isAttachedToWindow || !box.isShown) return@runCatching false
+            if (box.visibility != View.VISIBLE || box.windowVisibility != View.VISIBLE) {
+                return@runCatching false
+            }
+            if (box.alpha <= 0.01f || box.width <= 0) return@runCatching false
+            // 侧边栏收起可能只是把整个窗口平移到屏幕外（window 仍 VISIBLE），
+            // 还要确认面板真的落在屏幕范围内。
+            val location = IntArray(2)
+            box.getLocationInWindow(location)
+            val screenWidth = box.resources?.displayMetrics?.widthPixels ?: return@runCatching true
+            location[0] + box.width > 0 && location[0] < screenWidth
+        }.getOrDefault(false)
     }
 
     /**

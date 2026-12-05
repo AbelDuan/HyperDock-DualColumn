@@ -76,6 +76,11 @@ object SidebarDefaultExpandHook : BaseHook() {
             val result = chain.proceed()
             // 每次打开都标记「提交后定位到最近应用」，由列表注入方在数据到位时滚一次。
             if (opening) SidebarShortcutController.notifySidebarOpened()
+            if (opening && !autoExpandEnabled()) {
+                log(module, "expand skipped: enabled=" +
+                    ConfigManager.getBoolean(PREF_ENABLED, true) +
+                    " toolbox=${SidebarColumnsHook.boxPanelVisible()}")
+            }
             if (opening && autoExpandEnabled()) {
                 val wrapper = chain.args.firstOrNull() ?: return@intercept result
                 val panel = findPanelLayout(wrapper)

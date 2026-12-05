@@ -135,10 +135,12 @@ object SidebarDefaultExpandHook : BaseHook() {
                     val opening = chain.args.getOrNull(1) as? Boolean ?: return@runCatching
                     val wrapper = chain.args.firstOrNull() ?: return@runCatching
                     if (!opening) {
+                        log(module, "NewDock transform close")
                         expandAttempted.set(false)
                         sidebarOpen.set(false)
                         return@runCatching
                     }
+                    log(module, "NewDock transform open")
                     sidebarOpen.set(true)
                     SidebarShortcutController.notifySidebarOpened()
                     scheduleAutoExpand(module, wrapper)
@@ -160,18 +162,27 @@ object SidebarDefaultExpandHook : BaseHook() {
             log(module, "expand skipped: toolbox visible or disabled")
             return
         }
-        if (!expandAttempted.compareAndSet(false, true)) return
+        if (!expandAttempted.compareAndSet(false, true)) {
+            log(module, "expand skipped: already attempted for this open")
+            return
+        }
+        log(module, "auto expand scheduled")
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         var attempt = 0
         val task = object : Runnable {
             override fun run() {
-                if (!autoExpandEnabled()) return
+                if (!autoExpandEnabled()) {
+                    log(module, "auto expand aborted: toolbox or disabled")
+                    return
+                }
                 val panel = findPanelLayout(wrapper)
                 if (panel == null) {
+                    log(module, "auto expand waiting panel, attempt=$attempt")
                     if (attempt++ < 3) handler.postDelayed(this, 200L) else expandAttempted.set(false)
                     return
                 }
                 preparePanelHooks(module, panel)
+                log(module, "auto expand invoking")
                 expandAllApps(module, panel)
             }
         }
@@ -291,6 +302,7 @@ object SidebarDefaultExpandHook : BaseHook() {
      * 仅在普通 Dock（type == 4）且尚未展开时执行。
      */
     private fun expandAllApps(module: XposedModule, turbo: Any?) {
+        log(module, "expandAllApps type=${turbo?.javaClass?.simpleName}")
         if (!autoExpandEnabled()) {
             logWarn(module, "expand skipped: auto expand disabled")
             return

@@ -67,6 +67,7 @@ object SidebarDefaultExpandHook : BaseHook() {
         hookWrapperPreload(module, openMethod.parameterTypes[0])
         hookPanelReleaseWithDexKit(module, classLoader, openMethod.parameterTypes[0])
         hookDockTypeDiscovery(module, classLoader, openMethod.parameterTypes[0])
+        hookDockSignals(module, openMethod)
         module.hook(openMethod).intercept { chain ->
             val opening = chain.args.getOrNull(1) as? Boolean ?: false
             sidebarOpen.set(opening)
@@ -98,6 +99,42 @@ object SidebarDefaultExpandHook : BaseHook() {
             }
             result
         }
+    }
+
+
+    /**
+     * 诊断：NewDock 的开合不是走上面那个 6 参静态入口（外屏实测 d.D 从未被调用），
+     * 先把同一个 wrapper 类里所有 `static void(wrapper, boolean, ...)` 打点，
+     * 确认开合到底触发哪一个、参数含义是什么。
+     */
+    private fun hookDockSignals(module: XposedModule, openMethod: Method) {
+        val owner = openMethod.declaringClass
+        val wrapperType = openMethod.parameterTypes[0]
+        val candidates = owner.declaredMethods.filter { method ->
+            Modifier.isStatic(method.modifiers) && method.returnType == Void.TYPE &&
+                method.parameterCount >= 2 && method.parameterTypes[0] == wrapperType &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+        }
+        candidates.forEach { method ->
+            runCatching {
+                method.isAccessible = true
+                module.hook(method).intercept { chain ->
+                    val result = chain.proceed()
+                    runCatching {
+                        val flag = chain.args.getOrNull(1) as? Boolean
+                        val root = chain.args.firstOrNull()?.let { findRootView(it) }
+                        log(
+                            module,
+                            "signal ${owner.simpleName}.${method.name}($flag) " +
+                                "shown=${root?.isShown} attached=${root?.isAttachedToWindow} " +
+                                "vis=${root?.visibility}",
+                        )
+                    }
+                    result
+                }
+            }.onFailure { logWarn(module, "signal hook ${method.name} failed: ${it.message}") }
+        }
+        log(module, "dock signals hooked: ${candidates.map { it.name }}")
     }
 
     private fun hookWrapperPreload(module: XposedModule, wrapperClass: Class<*>) {

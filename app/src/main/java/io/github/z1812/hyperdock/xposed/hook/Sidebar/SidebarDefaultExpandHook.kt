@@ -46,6 +46,8 @@ object SidebarDefaultExpandHook : BaseHook() {
     private val silentHookInstalled = AtomicBoolean(false)
     /** 本次展开是否已经尝试过自动展开（NewDock 的 C(true) 会重复回调）。 */
     private val expandAttempted = AtomicBoolean(false)
+    /** 上次真正展开的时间，用于合并同一帧里的重复开合回调。 */
+    @Volatile private var lastExpandAt = 0L
     private val retainedPanelFields = Collections.synchronizedMap(WeakHashMap<Class<*>, Field>())
     private val dockTypeAccessors = Collections.synchronizedMap(WeakHashMap<Class<*>, Pair<Field, Method>>())
 
@@ -143,6 +145,15 @@ object SidebarDefaultExpandHook : BaseHook() {
                     log(module, "NewDock transform open")
                     sidebarOpen.set(true)
                     SidebarShortcutController.notifySidebarOpened()
+                    if (SidebarColumnsHook.allAppsPanelOpened()) {
+                        log(module, "expand skipped: panel already open")
+                        return@runCatching
+                    }
+                    // 收起时宿主不一定会回调 close，这里按「距上次展开超过 1s」把
+                    // 这一次 open 当成新的开合会话；同一帧里的重复回调不会重开面板。
+                    if (android.os.SystemClock.uptimeMillis() - lastExpandAt > 1000L) {
+                        expandAttempted.set(false)
+                    }
                     scheduleAutoExpand(module, wrapper)
                 }
                 result
@@ -184,6 +195,7 @@ object SidebarDefaultExpandHook : BaseHook() {
                 preparePanelHooks(module, panel)
                 log(module, "auto expand invoking")
                 expandAllApps(module, panel)
+                lastExpandAt = android.os.SystemClock.uptimeMillis()
             }
         }
         handler.postDelayed(task, 320L)

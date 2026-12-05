@@ -1361,6 +1361,9 @@ object SidebarColumnsHook : BaseHook() {
      */
     internal fun allAppsColumns(): Int = ALL_APPS_PANEL_COLUMNS
 
+    /** 全部应用面板当前是否处于展开态（宿主 `setBottomIconSelected(true)` 之后）。 */
+    internal fun allAppsPanelOpened(): Boolean = allAppsPanelOpen
+
     /**
      * 目标列数：默认两列（由 [PREF_ENABLED] 开关控制）。
      *

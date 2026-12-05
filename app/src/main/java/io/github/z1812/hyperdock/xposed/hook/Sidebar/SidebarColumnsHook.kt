@@ -1001,14 +1001,21 @@ object SidebarColumnsHook : BaseHook() {
         val target = targetWidth(context, columns)
         if (target <= 0 || dock.width <= 0 || box.width <= 0) return true
         val boxLocation = IntArray(2).also { box.getLocationInWindow(it) }
+        val dockLocation = IntArray(2).also { dock.getLocationInWindow(it) }
         val containerLocation = IntArray(2).also { container.getLocationInWindow(it) }
         val available = container.width.takeIf { it > 0 }
             ?: ((dock.resources?.displayMetrics?.widthPixels ?: return true) - containerLocation[0])
         if (available <= 0) return true
-        val boxRight = boxLocation[0] - containerLocation[0] + box.width
-        // dock 当前可能还是单列：把 box 按「当前 dock 宽度 → 目标宽度」的位移预测一次。
-        val predictedRight = boxRight + (target - dock.width)
-        return predictedRight <= available
+        val boxLeft = boxLocation[0] - containerLocation[0]
+        val dockLeft = dockLocation[0] - containerLocation[0]
+        // 加宽后 box 会被推向远离 dock 的一侧：在左边就继续往左，在右边就继续往右。
+        val shift = (target - dock.width).coerceAtLeast(0)
+        val boxOnRight = boxLeft + box.width / 2 >= dockLeft + dock.width / 2
+        return if (boxOnRight) {
+            boxLeft + box.width + shift <= available
+        } else {
+            boxLeft - shift >= 0
+        }
     }
 
     /** box 面板的列数决策只在结果变化时记一条，避免每次布局都刷日志。 */

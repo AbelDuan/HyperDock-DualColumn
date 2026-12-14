@@ -60,6 +60,7 @@ internal fun SidebarBehaviorPage(
     val shortcutsEnabled = rememberBooleanPreference(prefs, PrefKeys.SHORTCUTS_ENABLED, false)
     val quickActionsEnabled = rememberBooleanPreference(prefs, PrefKeys.QUICK_FUNCTIONS_ENABLED, false)
     val autoCloseMode = rememberStringPreference(prefs, PrefKeys.SIDEBAR_AUTO_CLOSE_MODE, PrefKeys.AUTO_CLOSE_ALL)
+    val backToClose = rememberBooleanPreference(prefs, PrefKeys.SIDEBAR_BACK_TO_CLOSE, true)
     val autoCloseLabels = remember {
         listOf(
             PrefKeys.AUTO_CLOSE_OFF to R.string.sidebar_auto_close_off,
@@ -200,6 +201,15 @@ internal fun SidebarBehaviorPage(
                     val next = autoCloseLabels.getOrNull(index)?.first ?: PrefKeys.AUTO_CLOSE_ALL
                     autoCloseMode.value = next
                     prefs.putString(PrefKeys.SIDEBAR_AUTO_CLOSE_MODE, next)
+                }
+                PreferenceSwitch(
+                    title = stringResource(R.string.sidebar_back_to_close),
+                    summary = stringResource(R.string.sidebar_back_to_close_summary),
+                    icon = null,
+                    checked = backToClose.value,
+                ) {
+                    backToClose.value = it
+                    prefs.putBoolean(PrefKeys.SIDEBAR_BACK_TO_CLOSE, it)
                 }
             }
         }

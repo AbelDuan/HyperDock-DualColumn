@@ -121,6 +121,23 @@ object ShortcutCatalog {
         return null
     }
 
+    /**
+     * 配置里还留着、但当前解析不出来的条目（典型场景：磁贴所属应用被卸载 /
+     * 换了版本后服务改名）。设置页必须把它显示出来 —— 否则这条配置在界面上
+     * 完全隐身，用户既看不到也删不掉，而 Hook 侧仍会把它注入侧边栏，显示成
+     * 「com.xxx + 占位图标」。
+     */
+    fun unavailable(context: Context, id: String): ShortcutItem {
+        val pkg = id.substringBeforeLast('/').ifBlank { id }
+        return ShortcutItem(
+            id = id,
+            name = pkg,
+            owner = context.getString(R.string.shortcut_owner_unavailable),
+            isSystem = false,
+            packageName = null,
+        )
+    }
+
     fun all(context: Context): List<ShortcutItem> {
         val systemOwner = context.getString(R.string.shortcut_owner_system)
         val system = systemEntries(context).map { entry ->

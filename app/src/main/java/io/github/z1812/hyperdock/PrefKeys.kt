@@ -43,6 +43,15 @@ object PrefKeys {
      * 原生点应用必然收起侧边栏）。开关类磁贴无论取哪个值都保持展开。
      */
     const val SIDEBAR_AUTO_CLOSE_MODE = "sidebar_auto_close_mode"
+    /**
+     * 侧边栏展开时按返回键（含全面屏手势返回）收起侧边栏。
+     *
+     * 侧边栏是安全中心 :ui 进程里的 `TYPE_SYSTEM_ALERT` 浮层，原生带
+     * `FLAG_NOT_FOCUSABLE`，返回键根本到不了它，只会落到下层应用（实测会把
+     * 前台应用直接退掉）。开启后 Hook 在展开期间临时清掉该 flag，让窗口接收
+     * 按键，从而把返回交还给侧边栏自己处理。
+     */
+    const val SIDEBAR_BACK_TO_CLOSE = "sidebar_back_to_close"
 
     /** [SIDEBAR_AUTO_CLOSE_MODE] 的合法取值，顺序与设置页下拉项一致。 */
     val AUTO_CLOSE_MODES = listOf(AUTO_CLOSE_OFF, AUTO_CLOSE_SHORTCUTS, AUTO_CLOSE_QUICK_LAUNCH, AUTO_CLOSE_ALL)
@@ -112,6 +121,7 @@ object PrefKeys {
         ALL_APPS_PANEL_COLUMNS_OUTER,
         SIDEBAR_QUICK_SLOT,
         SIDEBAR_AUTO_CLOSE_MODE,
+        SIDEBAR_BACK_TO_CLOSE,
         ALL_APPS_RECENT_OPEN_ENABLED,
         ALL_APPS_RECENT_TASK_ENABLED,
         ALL_APPS_RECENT_ORDER,
@@ -137,6 +147,7 @@ object PrefKeys {
         ALL_APPS_PANEL_COLUMNS_OUTER,
         SIDEBAR_QUICK_SLOT,
         SIDEBAR_AUTO_CLOSE_MODE,
+        SIDEBAR_BACK_TO_CLOSE,
         ALL_APPS_CUSTOM_ENABLED,
         ALL_APPS_CUSTOM_MODE,
         ALL_APPS_CUSTOM_PACKAGES,

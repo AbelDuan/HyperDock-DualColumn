@@ -82,6 +82,8 @@
     <string name="sidebar_auto_close_shortcuts">仅内置快捷方式</string>
     <string name="sidebar_auto_close_quick_launch">仅快速启动</string>
     <string name="sidebar_auto_close_all">所有场景</string>
+    <string name="sidebar_back_to_close">返回键收起侧边栏</string>
+    <string name="sidebar_back_to_close_summary">侧边栏展开时按返回（含全面屏手势返回）直接收起，不再把下层应用退掉</string>
     <string name="shortcut_custom_style">样式自定义</string>
     <string name="shortcut_custom_style_summary">自定义快捷方式在关闭与开启状态下的背景和图标颜色</string>
     <string name="shortcut_style_background_off">关闭状态背景</string>
@@ -122,6 +124,7 @@
     <string name="shortcuts_added">已添加</string>
     <string name="shortcuts_not_added">未添加</string>
     <string name="shortcut_owner_system">系统应用</string>
+    <string name="shortcut_owner_unavailable">已失效</string>
     <string name="shortcut_owner_hyperisland">HyperIsland</string>
     <string name="shortcut_hyperisland_motion_photo">实况录制</string>
     <string name="shortcut_hyperisland_screen_record">屏幕录制</string>

@@ -1353,6 +1353,13 @@ internal object SidebarShortcutController {
             // 第三方磁贴：icon 留空（见上方注释），默认图标走 loadInjectedDrawable。
             val pkg = id.substringBeforeLast('/')
             val component = ComponentName.unflattenFromString(normalizeComponentId(id)) ?: return null
+            // 磁贴所属应用被卸载、或换了版本后服务改名，配置里只剩一个 id。
+            // 继续注入只会得到「包名 + 占位图标」的死条目：点不动，设置页里又
+            // 因为解析不出目录项而看不见 —— 用户根本删不掉。直接跳过。
+            if (!isTileAvailable(component)) {
+                Log.w(TAG, "skip unavailable tile: $id")
+                return null
+            }
             ShortcutTarget(
                 pkg,
                 "",
@@ -1362,6 +1369,12 @@ internal object SidebarShortcutController {
         } else {
             null
         }
+    }
+
+    /** 磁贴是否仍然可用：服务还在就注入（应用在、服务改名/删掉都不再注入）。 */
+    private fun isTileAvailable(component: ComponentName): Boolean {
+        val pm = appContext()?.packageManager ?: return true
+        return runCatching { pm.getServiceInfo(component, 0) }.isSuccess
     }
 
     private data class ShortcutTarget(

@@ -1,6 +1,7 @@
 package io.github.z1812.hyperdock.xposed
 
 import io.github.z1812.hyperdock.xposed.hook.Sidebar.SidebarCloseHook
+import io.github.z1812.hyperdock.xposed.hook.Sidebar.SidebarBackHook
 import io.github.z1812.hyperdock.xposed.hook.Sidebar.SidebarColumnsHook
 import io.github.z1812.hyperdock.xposed.hook.Sidebar.SidebarDockSlotHook
 import io.github.z1812.hyperdock.xposed.hook.Sidebar.SidebarDefaultExpandHook
@@ -43,6 +44,7 @@ class HyperDockModule : XposedModule() {
                 SidebarDefaultExpandHook.init(this, param)
                 SidebarShortcutHook.init(this, param)
                 SidebarCloseHook.init(this, param)
+                SidebarBackHook.init(this, param)
                 SidebarColumnsHook.init(this, param)
                 SidebarDockSlotHook.init(this, param)
             }

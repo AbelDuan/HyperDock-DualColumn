@@ -197,7 +197,12 @@ internal fun ShortcutPage(
     val orderedAdded = remember(added.value, order.value, catalog, context) {
         val recorded = order.value.split(',').filter { it.isNotBlank() }
         val byId = catalog.associateBy { it.id }
-        val resolved = added.value.mapNotNull { id -> byId[id] ?: ShortcutCatalog.resolveAdded(context, id) }
+        // 目录里找不到、也解析不出来的 id 仍然要显示：它是配置里真实存在的
+        // 条目（常见于磁贴应用被卸载），Hook 侧会把它注入成「包名 + 占位图标」。
+        // 这里补一个占位条目，让用户能在设置页里长按 / 点击删掉。
+        val resolved = added.value.map { id ->
+            byId[id] ?: ShortcutCatalog.resolveAdded(context, id) ?: ShortcutCatalog.unavailable(context, id)
+        }
         val byResolved = resolved.associateBy { it.id }
         val known = recorded.mapNotNull { byResolved[it] }
         val rest = resolved.filter { it.id !in recorded }

@@ -1,13 +1,16 @@
 package io.github.z1812.hyperdock.xposed.hook.Sidebar
 
 import android.app.Application
+import android.content.Context
+import android.graphics.PixelFormat
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowInsets
 import android.view.WindowManager
 import io.github.z1812.hyperdock.PrefKeys
 import io.github.z1812.hyperdock.xposed.ConfigManager
+import io.github.z1812.hyperdock.xposed.LogUtil as Log
 import io.github.z1812.hyperdock.xposed.hook.BaseHook
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
@@ -17,21 +20,21 @@ import java.util.WeakHashMap
 /**
  * 返回键（含全面屏手势返回）收起侧边栏。
  *
- * 为什么不能直接 hook 侧边栏里的 View：侧边栏面板是安全中心 `:ui` 进程向
- * WindowManager 添加的 `TYPE_SYSTEM_ALERT` 浮层，原生 LayoutParams 带
- * `FLAG_NOT_FOCUSABLE`。窗口拿不到输入焦点，`BACK` 就只会在下层的焦点窗口
- * （桌面/前台应用）里派发 —— 实测：侧边栏展开时按返回，侧边栏纹丝不动、
- * 前台应用被退到桌面。所以本 Hook 做两件事：
+ * 侧边栏面板是安全中心 `:ui` 进程里的 `TYPE_SYSTEM_ALERT` 浮层，原生带
+ * `FLAG_NOT_FOCUSABLE`：窗口拿不到输入焦点，`BACK` 只会派发给下层焦点窗口
+ * （桌面/前台应用）—— 实测会把前台应用直接退掉，侧边栏纹丝不动。
  *
- * 1. 展开期间临时清掉窗口的 `FLAG_NOT_FOCUSABLE`，让面板自己成为焦点窗口；
- *    收起时（窗口尺寸回到侧边条）立刻把 flag 加回去，避免 65px 宽的侧边条
- *    长期抢焦点。flag 只在本条 update 里改，不写回宿主常驻配置。
- * 2. hook 面板根 View 的按键分发，命中 `KEYCODE_BACK` 时调用
- *    [SidebarCloseHook.closeSidebar]（走系统自身的动画收起路径），并把事件吞掉。
+ * **不能**直接给侧边栏窗口清掉 `FLAG_NOT_FOCUSABLE` 来收键：它一旦成为焦点
+ * 应用窗口，WMS/SystemUI 会把它按全屏应用处理，状态栏被压到它下面（实测
+ * 展开期间状态栏整条看不见），这会顺带改掉用户已经习惯的显示效果。
  *
- * 判定窗口的方式：`type == TYPE_SYSTEM_ALERT` 且视图子树里有 `TurboLayout`
- * （侧边栏内容根，名字稳定）；展开瞬间树还没建好时，退化为「全屏的
- * SYSTEM_ALERT 浮层也算」，避免首次展开拿不到窗口。
+ * 所以这里用一个 **1×1、不可触摸、可聚焦** 的辅助窗口接键：
+ * - 侧边栏展开时把它加进来，窗口管理器自动把输入焦点给它（它不挡触摸）；
+ * - 它的 `dispatchKeyEvent` 命中 `KEYCODE_BACK` 时调用
+ *   [SidebarCloseHook.closeSidebar]（系统自身的动画收起路径），并吞掉事件；
+ * - 侧边栏收起时立刻移除，焦点交还前台应用。
+ *
+ * 侧边栏窗口本身全程保持原样（flags、z 序、insets 都不动），状态栏不受影响。
  */
 object SidebarBackHook : BaseHook() {
     private const val TAG = "HyperDock[SidebarBack]"
@@ -45,19 +48,16 @@ object SidebarBackHook : BaseHook() {
     private const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
 
     private const val MAX_VIEW_DEPTH = 10
-    /** 会把自己窗口按"沉浸式"处理、连带收起系统栏的标志位。 */
-    private const val SYSTEM_BAR_HIDE_FLAGS =
-        View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_IMMERSIVE or
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
     private const val MAX_CHILDREN = 64
 
-    /** 已确认属于侧边栏的窗口实例；按键只在这一棵视图树上拦截。 */
+    /** 已确认属于侧边栏的窗口实例。 */
     @Volatile private var dockView: View? = null
 
     /** 侧边栏当前是否处于展开态（窗口被撑成全屏）。 */
     @Volatile private var expanded = false
+
+    /** 接键用的 1×1 辅助窗口；只在侧边栏展开期间存在。 */
+    @Volatile private var keyWindow: View? = null
 
     /** 窗口判定缓存：命中的窗口记 true，未命中的下次 update 再判（树可能还没建完）。 */
     private val dockWindows = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
@@ -74,10 +74,9 @@ object SidebarBackHook : BaseHook() {
             return
         }
         hookWindowLayout(module)
-        hookKeyDispatch(module)
     }
 
-    // ── 窗口属性：展开可聚焦，收起还原 ─────────────────────────────────────────
+    // ── 窗口监听：跟随侧边栏展开/收起增减接键窗口 ─────────────────────────────
 
     private fun hookWindowLayout(module: XposedModule) {
         val impl = runCatching { Class.forName("android.view.WindowManagerImpl") }.getOrNull()
@@ -112,63 +111,30 @@ object SidebarBackHook : BaseHook() {
         log(module, "window layout hooks installed")
     }
 
-    /**
-     * 只在「确认是侧边栏面板」的窗口上动 flags。
-     *
-     * params 是宿主本次传给 WindowManager 的实例，改完立刻随这次的 relayout 生效；
-     * 宿主后续 update 时会带上它自己的常驻 flags，所以收起时必须把
-     * `FLAG_NOT_FOCUSABLE` 加回去。
-     */
     private fun onWindowLayout(module: XposedModule, args: List<Any?>) {
         val view = args.getOrNull(0) as? View ?: return
         val params = args.getOrNull(1) as? WindowManager.LayoutParams ?: return
         if (params.type != DOCK_WINDOW_TYPE) return
+        // 我们自己的接键窗口也是 SYSTEM_ALERT，别把自己当成侧边栏。
+        if (view === keyWindow) return
 
         val fullBleed = params.width == ViewGroup.LayoutParams.MATCH_PARENT &&
             params.height == ViewGroup.LayoutParams.MATCH_PARENT
         if (!isDockWindow(view, fullBleed)) return
 
         dockView = view
-        expanded = fullBleed
-
-        if (!backToCloseEnabled()) return
-        val focusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-        when {
-            fullBleed && !focusable -> {
-                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-                // 可聚焦窗口会被 PhoneWindowManager 当成"前台应用窗口"参与系统栏判定：
-                // 宿主原本带的全屏/沉浸标志此时才真正生效，状态栏会被收走。
-                // 面板自己不需要那些标志（它在 NOT_FOCUSABLE 时本来就撑满全屏），
-                // 这里把它们一起去掉，并主动声明系统栏可见。
-                val hidden = params.systemUiVisibility and SYSTEM_BAR_HIDE_FLAGS
-                if (hidden != 0) {
-                    params.systemUiVisibility = params.systemUiVisibility and SYSTEM_BAR_HIDE_FLAGS.inv()
-                    log(module, "sidebar expanded: cleared system-ui hide flags=0x${hidden.toString(16)}")
-                }
-                requestSystemBarsVisible(view)
-                log(module, "sidebar expanded: focusable window for back key")
-            }
-            !fullBleed && focusable -> {
-                // 收起态必须还原：可聚焦的侧边条会长期抢走输入焦点。
-                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                log(module, "sidebar collapsed: restores not-focusable")
-            }
+        if (fullBleed == expanded) {
+            // 状态没变：仍然保证展开态有接键窗口（宿主可能重建过窗口树）。
+            if (expanded) ensureKeyWindow(module, view)
+            return
         }
-    }
-
-    /**
-     * 面板拿到输入焦点后，状态栏有时会被系统按"前台全屏应用"收走。
-     * 这里对面板自己的 WindowInsetsController 显式请求系统栏可见 ——
-     * 只影响本窗口的 insets 请求，不动其他进程。
-     */
-    private fun requestSystemBarsVisible(view: View) {
-        runCatching {
-            view.post {
-                val controller = view.windowInsetsController ?: return@post
-                controller.show(
-                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars(),
-                )
-            }
+        expanded = fullBleed
+        if (fullBleed) {
+            log(module, "sidebar expanded: attach back-key window")
+            ensureKeyWindow(module, view)
+        } else {
+            log(module, "sidebar collapsed: detach back-key window")
+            removeKeyWindow(module)
         }
     }
 
@@ -202,37 +168,65 @@ object SidebarBackHook : BaseHook() {
         return false
     }
 
-    // ── 按键：BACK 关闭侧边栏 ─────────────────────────────────────────────────
+    // ── 接键窗口 ──────────────────────────────────────────────────────────────
 
-    private fun hookKeyDispatch(module: XposedModule) {
-        val method = runCatching {
-            ViewGroup::class.java.getDeclaredMethod("dispatchKeyEvent", KeyEvent::class.java)
-        }.getOrNull()
-        if (method == null) {
-            logWarn(module, "ViewGroup.dispatchKeyEvent unavailable")
-            return
+    private fun ensureKeyWindow(module: XposedModule, dockRoot: View) {
+        if (!backToCloseEnabled()) return
+        if (keyWindow != null) return
+        val context = dockRoot.context?.applicationContext ?: return
+        val wm = context.getSystemService(WindowManager::class.java) ?: return
+        val view = KeyCatcherView(context, module)
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            title = "HyperDockBackKey"
         }
-        method.isAccessible = true
-        module.hook(method).intercept { chain ->
-            val event = chain.args.getOrNull(0) as? KeyEvent
-            val target = dockView
-            if (event == null || target == null ||
-                chain.thisObject !== target ||
-                event.keyCode != KeyEvent.KEYCODE_BACK ||
-                !expanded ||
-                !backToCloseEnabled()
-            ) {
-                return@intercept chain.proceed()
+        runCatching { wm.addView(view, params) }
+            .onSuccess {
+                keyWindow = view
+                log(module, "back-key window added")
             }
-            if (event.action == KeyEvent.ACTION_UP) {
-                val closed = SidebarCloseHook.closeSidebar()
-                log(module, "back pressed: close sidebar=$closed")
-                // 关闭失败就放行，别把返回键吞掉让用户以为卡住。
-                if (!closed) return@intercept false
-            }
-            true
+            .onFailure { logWarn(module, "add back-key window failed: ${it.message}") }
+    }
+
+    private fun removeKeyWindow(module: XposedModule) {
+        val view = keyWindow ?: return
+        keyWindow = null
+        runCatching {
+            view.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
+        }.onFailure { logWarn(module, "remove back-key window failed: ${it.message}") }
+    }
+
+    /**
+     * 1×1 的接键窗口：可聚焦（这样 `BACK` 会派发到这里），不可触摸（不挡任何点击，
+     * 也不参与视觉）。除了 `BACK` 以外的按键原样交给基类。
+     */
+    private class KeyCatcherView(context: Context, private val module: XposedModule) : View(context) {
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
-        log(module, "key dispatch hook installed")
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    val closed = SidebarCloseHook.closeSidebar()
+                    Log.log(module, Log.DEBUG, TAG, "back pressed: close sidebar=$closed")
+                    if (!closed) return false
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
     }
 
     private fun isUiProcess(packageName: String, processName: String): Boolean {

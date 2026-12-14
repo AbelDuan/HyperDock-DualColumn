@@ -132,6 +132,27 @@ Made with ❤️ for HyperOS users
 - 相关文件：`app/src/main/java/io/github/z1812/hyperdock/xposed/hook/Sidebar/SidebarColumnsHook.kt`、`SidebarDockSlotHook.kt`、`compose/page/settings/QuickSlotPage.kt`。
 - 构建：Actions → `build-dualcolumn` → Run workflow；产物为 `hyperdock-dualcolumn` artifact。
 
+## 本仓库改动：返回键收起侧边栏
+
+侧边栏面板是安全中心 `:ui` 进程里的 `TYPE_SYSTEM_ALERT` 浮层，原生带 `FLAG_NOT_FOCUSABLE`，返回键只会派发给下层焦点窗口（实测会把前台应用直接退掉）。
+
+- 新增 `SidebarBackHook`：侧边栏展开时挂一个 **1×1、不可触摸、可聚焦** 的辅助窗口接 `BACK`，命中后调用 `SidebarCloseHook.closeSidebar()` 走系统自身的动画收起，收起即移除该窗口。
+- **不要**给侧边栏窗口本身清 `FLAG_NOT_FOCUSABLE`：窗口一旦成为焦点应用窗口，WMS/SystemUI 会把它按全屏应用处理，状态栏整条被压到下面（实测可见）。辅助窗口方案让侧边栏窗口的 flags / z 序 / insets 全程不变。
+- 开关：`sidebar_back_to_close`（设置 → 侧边栏 → 行为 →「返回键收起侧边栏」，默认开）。
+- 相关文件：`xposed/hook/Sidebar/SidebarBackHook.kt`、`xposed/HyperDockModule.kt`、`PrefKeys.kt`、`compose/page/settings/SidebarBehaviorPage.kt`。
+
+### 失效快捷方式的处理
+
+- 磁贴所属应用被卸载、或服务改名后，配置里仍留着 `pkg/cls`：以前会注入成「包名 + 占位图标」的死条目，又因为解析不出目录项而不在设置页显示，用户删不掉。
+- Hook 侧：`SidebarShortcutController.resolveShortcut` 先 `getServiceInfo` 确认服务还在，不在就不注入。
+- 设置页：`ShortcutCatalog.unavailable()` 为解析不出的已存 id 造一个「已失效」占位条目，长按/点击可删除。
+
+### 与上游同步
+
+- 上游：`git remote add upstream https://github.com/1812z/HyperDock`，`git fetch upstream && git rebase upstream/main`。
+- 冲突面集中在 `xposed/hook/Sidebar/`（`SidebarColumnsHook`、`SidebarDefaultExpandHook`、`SidebarShortcutController`）、`xposed/HyperDockModule.kt`、`PrefKeys.kt` 与 `compose/page/settings/`。
+- 每次发布：改 `gradle.properties`（`appVersionName`/`appVersionCode`）与 `.github/workflows/build.yml` 里同名参数，push `main` 即出包。
+
 ## 本仓库改动：系统应用过滤与应用排序
 
 ### 系统应用过滤

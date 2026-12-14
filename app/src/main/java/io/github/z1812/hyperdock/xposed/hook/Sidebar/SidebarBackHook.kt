@@ -4,6 +4,7 @@ import android.app.Application
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import io.github.z1812.hyperdock.PrefKeys
 import io.github.z1812.hyperdock.xposed.ConfigManager
@@ -44,6 +45,12 @@ object SidebarBackHook : BaseHook() {
     private const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
 
     private const val MAX_VIEW_DEPTH = 10
+    /** 会把自己窗口按"沉浸式"处理、连带收起系统栏的标志位。 */
+    private const val SYSTEM_BAR_HIDE_FLAGS =
+        View.SYSTEM_UI_FLAG_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
     private const val MAX_CHILDREN = 64
 
     /** 已确认属于侧边栏的窗口实例；按键只在这一棵视图树上拦截。 */
@@ -125,16 +132,42 @@ object SidebarBackHook : BaseHook() {
         expanded = fullBleed
 
         if (!backToCloseEnabled()) return
-        val focusable = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE == 0
+        val focusable = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
         when {
             fullBleed && !focusable -> {
                 params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                // 可聚焦窗口会被 PhoneWindowManager 当成"前台应用窗口"参与系统栏判定：
+                // 宿主原本带的全屏/沉浸标志此时才真正生效，状态栏会被收走。
+                // 面板自己不需要那些标志（它在 NOT_FOCUSABLE 时本来就撑满全屏），
+                // 这里把它们一起去掉，并主动声明系统栏可见。
+                val hidden = params.systemUiVisibility and SYSTEM_BAR_HIDE_FLAGS
+                if (hidden != 0) {
+                    params.systemUiVisibility = params.systemUiVisibility and SYSTEM_BAR_HIDE_FLAGS.inv()
+                    log(module, "sidebar expanded: cleared system-ui hide flags=0x${hidden.toString(16)}")
+                }
+                requestSystemBarsVisible(view)
                 log(module, "sidebar expanded: focusable window for back key")
             }
             !fullBleed && focusable -> {
                 // 收起态必须还原：可聚焦的侧边条会长期抢走输入焦点。
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 log(module, "sidebar collapsed: restores not-focusable")
+            }
+        }
+    }
+
+    /**
+     * 面板拿到输入焦点后，状态栏有时会被系统按"前台全屏应用"收走。
+     * 这里对面板自己的 WindowInsetsController 显式请求系统栏可见 ——
+     * 只影响本窗口的 insets 请求，不动其他进程。
+     */
+    private fun requestSystemBarsVisible(view: View) {
+        runCatching {
+            view.post {
+                val controller = view.windowInsetsController ?: return@post
+                controller.show(
+                    WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars(),
+                )
             }
         }
     }

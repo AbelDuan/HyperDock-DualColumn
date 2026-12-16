@@ -74,6 +74,38 @@ object SidebarBackHook : BaseHook() {
             return
         }
         hookWindowLayout(module)
+        hookDockKeyDispatch(module)
+    }
+
+    /**
+     * 面板窗口自己拿到焦点时（宿主让面板可聚焦），`BACK` 会直接派发到它的根
+     * View。这里按实例过滤，只在根 View 上拦 `KEYCODE_BACK`，其余按键照原样走。
+     */
+    private fun hookDockKeyDispatch(module: XposedModule) {
+        val method = runCatching {
+            ViewGroup::class.java.getDeclaredMethod("dispatchKeyEvent", KeyEvent::class.java)
+        }.getOrNull()
+        if (method == null) {
+            logWarn(module, "ViewGroup.dispatchKeyEvent unavailable")
+            return
+        }
+        method.isAccessible = true
+        module.hook(method).intercept { chain ->
+            val target = dockView
+            if (target != null && chain.thisObject === target && expanded && backToCloseEnabled()) {
+                val event = chain.args.getOrNull(0) as? KeyEvent
+                if (event != null && event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (event.action == KeyEvent.ACTION_UP) {
+                        val closed = SidebarCloseHook.closeSidebar()
+                        log(module, "panel back pressed: close sidebar=$closed")
+                        if (!closed) return@intercept false
+                    }
+                    return@intercept true
+                }
+            }
+            chain.proceed()
+        }
+        log(module, "panel key dispatch hook installed")
     }
 
     // ── 窗口监听：跟随侧边栏展开/收起增减接键窗口 ─────────────────────────────
@@ -123,17 +155,20 @@ object SidebarBackHook : BaseHook() {
         if (!isDockWindow(view, fullBleed)) return
 
         dockView = view
-        if (fullBleed == expanded) {
-            // 状态没变：仍然保证展开态有接键窗口（宿主可能重建过窗口树）。
-            if (expanded) ensureKeyWindow(module, view)
+        expanded = fullBleed
+        if (!fullBleed) {
+            removeKeyWindow(module)
             return
         }
-        expanded = fullBleed
-        if (fullBleed) {
-            log(module, "sidebar expanded: attach back-key window")
+        // 宿主自己让面板窗口可聚焦时（点搜索框输入，宿主走它原生的输入法流程），
+        // 必须把焦点让回去：否则 1×1 接键窗一直占着焦点，输入法会连到它而不是
+        // 侧边栏里的输入框，搜索框点了不弹键盘。此时返回键由面板根 View 直接
+        // 拦截（见 hookDockKeyDispatch）。
+        val windowFocusable =
+            (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+        if (backToCloseEnabled() && !windowFocusable) {
             ensureKeyWindow(module, view)
         } else {
-            log(module, "sidebar collapsed: detach back-key window")
             removeKeyWindow(module)
         }
     }
@@ -203,6 +238,8 @@ object SidebarBackHook : BaseHook() {
         keyWindow = null
         runCatching {
             view.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
+        }.onSuccess {
+            log(module, "back-key window removed")
         }.onFailure { logWarn(module, "remove back-key window failed: ${it.message}") }
     }
 

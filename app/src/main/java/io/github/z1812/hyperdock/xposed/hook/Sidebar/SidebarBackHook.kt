@@ -2,12 +2,22 @@ package io.github.z1812.hyperdock.xposed.hook.Sidebar
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.text.Editable
+import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.TextView
 import io.github.z1812.hyperdock.PrefKeys
 import io.github.z1812.hyperdock.xposed.ConfigManager
 import io.github.z1812.hyperdock.xposed.LogUtil as Log
@@ -16,25 +26,28 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 返回键（含全面屏手势返回）收起侧边栏。
+ * 侧边栏的「返回键收起」与「搜索框输入代理」。
  *
  * 侧边栏面板是安全中心 `:ui` 进程里的 `TYPE_SYSTEM_ALERT` 浮层，原生带
  * `FLAG_NOT_FOCUSABLE`：窗口拿不到输入焦点，`BACK` 只会派发给下层焦点窗口
  * （桌面/前台应用）—— 实测会把前台应用直接退掉，侧边栏纹丝不动。
  *
- * **不能**直接给侧边栏窗口清掉 `FLAG_NOT_FOCUSABLE` 来收键：它一旦成为焦点
- * 应用窗口，WMS/SystemUI 会把它按全屏应用处理，状态栏被压到它下面（实测
- * 展开期间状态栏整条看不见），这会顺带改掉用户已经习惯的显示效果。
+ * 但绝不能把面板窗口的 `FLAG_NOT_FOCUSABLE` 清掉：一旦它成为焦点应用窗口，
+ * WMS/SystemUI 会把它按全屏应用处理，点搜索框时整条状态栏被收走（实测）。
+ * 所以这里始终让面板保持 `NOT_FOCUSABLE`（宿主要清掉时压回去），改用两个
+ * 互补的机制：
  *
- * 所以这里用一个 **1×1、不可触摸、可聚焦** 的辅助窗口接键：
- * - 侧边栏展开时把它加进来，窗口管理器自动把输入焦点给它（它不挡触摸）；
- * - 它的 `dispatchKeyEvent` 命中 `KEYCODE_BACK` 时调用
- *   [SidebarCloseHook.closeSidebar]（系统自身的动画收起路径），并吞掉事件；
- * - 侧边栏收起时立刻移除，焦点交还前台应用。
+ * 1. **返回键**：展开期间挂一个 1×1、不可触摸、可聚焦的辅助窗口接 `KEYCODE_BACK`，
+ *    命中后调用 [SidebarCloseHook.closeSidebar]（系统自身的动画收起路径）。
+ * 2. **搜索输入法**：同一个辅助窗口里放一个 1×1 的隐藏 `EditText`。用户点面板里的
+ *    搜索框时，把焦点给这个隐藏输入框并 `showSoftInput`，键盘弹出的目标窗口是
+ *    那个 1×1 辅助窗口（面板窗口全程不可聚焦，状态栏不受影响）；输入文字通过
+ *    `TextWatcher` 与面板自己的搜索框双向同步，宿主照常按文本变化过滤列表。
  *
- * 侧边栏窗口本身全程保持原样（flags、z 序、insets 都不动），状态栏不受影响。
+ * 侧边栏收起时移除辅助窗口、隐藏输入法，焦点交还前台应用。
  */
 object SidebarBackHook : BaseHook() {
     private const val TAG = "HyperDock[SidebarBack]"
@@ -47,7 +60,10 @@ object SidebarBackHook : BaseHook() {
     /** 侧边栏内容的布局根，被布局 XML 引用，名字稳定。 */
     private const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
 
-    private const val MAX_VIEW_DEPTH = 10
+    /** 面板里搜索框的资源名（实测 `android.widget.EditText app:id/etSearch`）。 */
+    private const val SEARCH_EDIT_ID_NAME = "etSearch"
+
+    private const val MAX_VIEW_DEPTH = 12
     private const val MAX_CHILDREN = 64
 
     /** 已确认属于侧边栏的窗口实例。 */
@@ -56,8 +72,18 @@ object SidebarBackHook : BaseHook() {
     /** 侧边栏当前是否处于展开态（窗口被撑成全屏）。 */
     @Volatile private var expanded = false
 
-    /** 接键用的 1×1 辅助窗口；只在侧边栏展开期间存在。 */
-    @Volatile private var keyWindow: View? = null
+    /** 接键 + 输入代理用的 1×1 辅助窗口；只在侧边栏展开期间存在。 */
+    @Volatile private var keyWindow: KeyCatcherView? = null
+
+    /** 面板自己的搜索框（宿主视图），输入文字要同步回它。 */
+    @Volatile private var dockEdit: EditText? = null
+    private var watchedDockEdit: EditText? = null
+
+    /** 两侧文本互相回写期间置位，避免递归。 */
+    private val syncing = AtomicBoolean(false)
+
+    /** 宿主试图让面板窗口可聚焦时打过日志（避免每次 update 刷屏）。 */
+    @Volatile private var lastPanelFocusable = false
 
     /** 窗口判定缓存：命中的窗口记 true，未命中的下次 update 再判（树可能还没建完）。 */
     private val dockWindows = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
@@ -75,11 +101,12 @@ object SidebarBackHook : BaseHook() {
         }
         hookWindowLayout(module)
         hookDockKeyDispatch(module)
+        hookSearchFieldTouch(module)
     }
 
     /**
-     * 面板窗口自己拿到焦点时（宿主让面板可聚焦），`BACK` 会直接派发到它的根
-     * View。这里按实例过滤，只在根 View 上拦 `KEYCODE_BACK`，其余按键照原样走。
+     * 面板窗口万一拿到焦点（宿主让面板可聚焦），`BACK` 会直接派发到它的根
+     * View，这里按实例过滤再拦一次；正常路径下它始终保持 NOT_FOCUSABLE。
      */
     private fun hookDockKeyDispatch(module: XposedModule) {
         val method = runCatching {
@@ -108,7 +135,35 @@ object SidebarBackHook : BaseHook() {
         log(module, "panel key dispatch hook installed")
     }
 
-    // ── 窗口监听：跟随侧边栏展开/收起增减接键窗口 ─────────────────────────────
+    /**
+     * 用户点面板里的搜索框时启动输入代理。
+     *
+     * 用 `TextView.onTouchEvent`（EditText 自身不覆写这个方法）按实例过滤；只在
+     * 抬手那一刻 post 一次，宿主自己的触摸处理照常执行。
+     */
+    private fun hookSearchFieldTouch(module: XposedModule) {
+        val method = runCatching {
+            TextView::class.java.getDeclaredMethod("onTouchEvent", MotionEvent::class.java)
+        }.getOrNull()
+        if (method == null) {
+            logWarn(module, "TextView.onTouchEvent unavailable")
+            return
+        }
+        method.isAccessible = true
+        module.hook(method).intercept { chain ->
+            val target = dockEdit
+            if (target != null && chain.thisObject === target && expanded && backToCloseEnabled()) {
+                val event = chain.args.getOrNull(0) as? MotionEvent
+                if (event != null && event.actionMasked == MotionEvent.ACTION_UP) {
+                    target.post { beginImeProxy(module) }
+                }
+            }
+            chain.proceed()
+        }
+        log(module, "search field touch hook installed")
+    }
+
+    // ── 窗口监听：跟随侧边栏展开/收起增减辅助窗口 ─────────────────────────────
 
     private fun hookWindowLayout(module: XposedModule) {
         val impl = runCatching { Class.forName("android.view.WindowManagerImpl") }.getOrNull()
@@ -147,7 +202,7 @@ object SidebarBackHook : BaseHook() {
         val view = args.getOrNull(0) as? View ?: return
         val params = args.getOrNull(1) as? WindowManager.LayoutParams ?: return
         if (params.type != DOCK_WINDOW_TYPE) return
-        // 我们自己的接键窗口也是 SYSTEM_ALERT，别把自己当成侧边栏。
+        // 我们自己的辅助窗口也是 SYSTEM_ALERT，别把自己当成侧边栏。
         if (view === keyWindow) return
 
         val fullBleed = params.width == ViewGroup.LayoutParams.MATCH_PARENT &&
@@ -160,17 +215,27 @@ object SidebarBackHook : BaseHook() {
             removeKeyWindow(module)
             return
         }
-        // 宿主自己让面板窗口可聚焦时（点搜索框输入，宿主走它原生的输入法流程），
-        // 必须把焦点让回去：否则 1×1 接键窗一直占着焦点，输入法会连到它而不是
-        // 侧边栏里的输入框，搜索框点了不弹键盘。此时返回键由面板根 View 直接
-        // 拦截（见 hookDockKeyDispatch）。
+        if (!backToCloseEnabled()) {
+            removeKeyWindow(module)
+            return
+        }
+        // 宿主点搜索框时会试图把面板窗口置为可聚焦（走它原生的输入法流程），
+        // 但面板一旦可聚焦，状态栏就会被系统收走。压回 NOT_FOCUSABLE，输入
+        // 改由 1×1 辅助窗口里的隐藏 EditText 代理（beginImeProxy）。
         val windowFocusable =
             (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-        if (backToCloseEnabled() && !windowFocusable) {
-            ensureKeyWindow(module, view)
-        } else {
-            removeKeyWindow(module)
+        if (lastPanelFocusable != windowFocusable) {
+            lastPanelFocusable = windowFocusable
+            if (windowFocusable) {
+                log(module, "panel tried to become focusable: keeping NOT_FOCUSABLE")
+            }
         }
+        if (windowFocusable) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        ensureKeyWindow(module, view)
+        // 解析面板里的搜索框（找到一次后不再遍历；重建窗口时会清空重找）。
+        if (dockEdit == null) resolveSearchField(module, view)
     }
 
     /**
@@ -203,7 +268,130 @@ object SidebarBackHook : BaseHook() {
         return false
     }
 
-    // ── 接键窗口 ──────────────────────────────────────────────────────────────
+    // ── 搜索框定位与文本同步 ───────────────────────────────────────────────────
+
+    private fun resolveSearchField(module: XposedModule, root: View): EditText? {
+        val edit = findSearchField(root) ?: return dockEdit
+        if (dockEdit === edit) return edit
+        // 宿主换了搜索框实例：把旧的监听摘掉，重新挂到新实例上。
+        detachDockWatcher()
+        dockEdit = edit
+        attachDockWatcher(edit)
+        log(module, "search field resolved: ${edit.id != View.NO_ID}")
+        return edit
+    }
+
+    private fun findSearchField(root: View): EditText? {
+        val found = ArrayList<EditText>(2)
+        fun walk(view: View, depth: Int) {
+            if (depth > MAX_VIEW_DEPTH) return
+            if (found.size >= 8) return
+            if (view is EditText) found.add(view)
+            val group = view as? ViewGroup ?: return
+            val count = group.childCount
+            for (index in 0 until minOf(count, MAX_CHILDREN)) {
+                val child = group.getChildAt(index) ?: continue
+                walk(child, depth + 1)
+            }
+        }
+        walk(root, 0)
+        if (found.isEmpty()) return null
+        return found.firstOrNull { view ->
+            view.id != View.NO_ID &&
+                runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull() ==
+                SEARCH_EDIT_ID_NAME
+        } ?: found.first()
+    }
+
+    private fun detachDockWatcher() {
+        watchedDockEdit?.let { edit ->
+            runCatching { edit.removeTextChangedListener(dockWatcher) }
+        }
+        watchedDockEdit = null
+    }
+
+    private fun attachDockWatcher(edit: EditText) {
+        runCatching { edit.addTextChangedListener(dockWatcher) }
+        watchedDockEdit = edit
+    }
+
+    /** 面板搜索框的文本变化（含宿主清空按钮）→ 同步到代理输入框。 */
+    private val dockWatcher = object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) {
+            val view = keyWindow ?: return
+            if (syncing.get()) return
+            val text = s?.toString().orEmpty()
+            if (view.edit.text.toString() == text) return
+            syncing.set(true)
+            try {
+                view.edit.setText(text)
+                view.edit.setSelection(view.edit.text.length)
+            } finally {
+                syncing.set(false)
+            }
+        }
+    }
+
+    /** 代理输入框的文本变化 → 写回面板搜索框，宿主照常按文本过滤列表。 */
+    private val proxyWatcher = object : TextWatcher {
+        override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+        override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        override fun afterTextChanged(s: Editable?) {
+            val target = dockEdit ?: return
+            if (syncing.get()) return
+            val text = s?.toString().orEmpty()
+            if (target.text.toString() == text) return
+            syncing.set(true)
+            try {
+                target.setText(text)
+                target.setSelection(target.text.length)
+            } finally {
+                syncing.set(false)
+            }
+        }
+    }
+
+    /**
+     * 开始一次搜索输入：把焦点放到 1×1 辅助窗口里的隐藏 EditText 上并弹出输入法。
+     * 面板窗口本身保持 NOT_FOCUSABLE，状态栏不受影响。
+     */
+    private fun beginImeProxy(module: XposedModule) {
+        val view = keyWindow ?: return
+        val target = dockEdit ?: resolveSearchField(module, dockView ?: return) ?: return
+        // 把面板搜索框现有的文本带过来（可能是上一次搜索留下的）。
+        val current = target.text?.toString().orEmpty()
+        if (view.edit.text.toString() != current) {
+            syncing.set(true)
+            try {
+                view.edit.setText(current)
+                view.edit.setSelection(view.edit.text.length)
+            } finally {
+                syncing.set(false)
+            }
+        }
+        view.edit.requestFocus()
+        val imm = view.context.getSystemService(InputMethodManager::class.java)
+        if (imm == null) {
+            logWarn(module, "InputMethodManager unavailable")
+            return
+        }
+        val shown = runCatching {
+            imm.showSoftInput(view.edit, InputMethodManager.SHOW_IMPLICIT)
+        }.getOrDefault(false)
+        log(module, "search input proxy: showSoftInput=$shown")
+    }
+
+    private fun hideProxyIme(module: XposedModule) {
+        val view = keyWindow ?: return
+        runCatching {
+            val imm = view.context.getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }.onFailure { logWarn(module, "hide ime failed: ${it.message}") }
+    }
+
+    // ── 辅助窗口 ──────────────────────────────────────────────────────────────
 
     private fun ensureKeyWindow(module: XposedModule, dockRoot: View) {
         if (!backToCloseEnabled()) return
@@ -211,6 +399,11 @@ object SidebarBackHook : BaseHook() {
         val context = dockRoot.context?.applicationContext ?: return
         val wm = context.getSystemService(WindowManager::class.java) ?: return
         val view = KeyCatcherView(context, module)
+        view.edit.addTextChangedListener(proxyWatcher)
+        view.edit.setOnEditorActionListener { _, actionId, _ ->
+            dockEdit?.let { target -> runCatching { target.onEditorAction(actionId) } }
+            false
+        }
         val params = WindowManager.LayoutParams(
             1,
             1,
@@ -224,18 +417,23 @@ object SidebarBackHook : BaseHook() {
             x = 0
             y = 0
             title = "HyperDockBackKey"
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
         }
         runCatching { wm.addView(view, params) }
             .onSuccess {
                 keyWindow = view
+                dockEdit = null
                 log(module, "back-key window added")
+                dockRoot.post { resolveSearchField(module, dockRoot) }
             }
             .onFailure { logWarn(module, "add back-key window failed: ${it.message}") }
     }
 
     private fun removeKeyWindow(module: XposedModule) {
         val view = keyWindow ?: return
+        hideProxyIme(module)
         keyWindow = null
+        lastPanelFocusable = false
         runCatching {
             view.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
         }.onSuccess {
@@ -244,13 +442,25 @@ object SidebarBackHook : BaseHook() {
     }
 
     /**
-     * 1×1 的接键窗口：可聚焦（这样 `BACK` 会派发到这里），不可触摸（不挡任何点击，
-     * 也不参与视觉）。除了 `BACK` 以外的按键原样交给基类。
+     * 1×1 的辅助窗口：可聚焦（接 BACK 与输入法）、不可触摸（不挡任何点击）。
+     * 里面嵌一个同尺寸的隐藏 EditText，专门当输入法的连接目标。
      */
-    private class KeyCatcherView(context: Context, private val module: XposedModule) : View(context) {
+    private class KeyCatcherView(context: Context, private val module: XposedModule) : FrameLayout(context) {
+        val edit: EditText = EditText(context).apply {
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            background = null
+            setTextColor(Color.TRANSPARENT)
+            setHint("")
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
         init {
             isFocusable = true
             isFocusableInTouchMode = true
+            addView(edit, LayoutParams(1, 1))
         }
 
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {

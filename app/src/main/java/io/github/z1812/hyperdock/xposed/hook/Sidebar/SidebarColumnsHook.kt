@@ -66,6 +66,18 @@ object SidebarColumnsHook : BaseHook() {
      */
     private const val ALL_APPS_PANEL_COLUMNS = 4
 
+    /**
+     * 全部应用面板的理想宽度（dp）。
+     *
+     * 宿主给手机模式的宽度是 dp_285；四列（48dp 图标 + 两侧 10dp 内边距）在
+     * 这个宽度里正好排满。宿主会按屏幕形态在 285/460/553dp 之间切换，导致
+     * 内外屏宽度跳变，外屏 460dp 还会顶出屏幕，所以这里统一用 285dp，
+     * 只用当前屏的真实可用宽度做上限。
+     */
+    private const val ALL_APPS_IDEAL_WIDTH_DP = 285f
+    /** TurboLayout 给面板留的左右外边距（宿主 dp_8）。 */
+    private const val ALL_APPS_SIDE_MARGIN_DP = 8f
+
     private const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
     private const val RECYCLER_VIEW_CLASS = "androidx.recyclerview.widget.RecyclerView"
     private const val LAYOUT_MANAGER_CLASS = "androidx.recyclerview.widget.RecyclerView\$LayoutManager"
@@ -303,6 +315,7 @@ object SidebarColumnsHook : BaseHook() {
                 // ——它按 dock 的 displayList 算 span，会把面板标题/图标错位。
                 if (isAllAppsRecycler(self) || isAllAppsByAdapter(self)) {
                     val columns = desiredAllAppsColumns(self)
+                    allAppsTargets.add(self)
                     val incoming = chain.args.getOrNull(0)
                     captureOriginalSpanLookup(self, incoming)
                     val rvParams = self.layoutParams
@@ -317,7 +330,10 @@ object SidebarColumnsHook : BaseHook() {
                         installAllAppsSpanLookup(module, incoming, self, columns)
                         installAllAppsLayoutHook(module, self, null, columns)
                         val result = chain.proceed()
-                        self.post { applyAllAppsSpan(module, self, columns) }
+                        self.post {
+                            applyAllAppsSpan(module, self, columns)
+                            ensureAllAppsPanelLayout(module, self, columns)
+                        }
                         return@intercept result
                     }
                     if (columns > 1) {
@@ -326,7 +342,9 @@ object SidebarColumnsHook : BaseHook() {
                             appliedColumns[self] = columns
                             installAllAppsSpanLookup(module, grid, self, columns)
                             installAllAppsLayoutHook(module, self, null, columns)
-                            return@intercept chain.proceed(arrayOf<Any?>(grid))
+                            val result = chain.proceed(arrayOf<Any?>(grid))
+                            self.post { ensureAllAppsPanelLayout(module, self, columns) }
+                            return@intercept result
                         }
                     }
                     return@intercept chain.proceed()
@@ -532,7 +550,7 @@ object SidebarColumnsHook : BaseHook() {
                 ensureAllAppsLayout(host, recycler, cols)
             }
         }
-        logWarn(module, "all-apps apply columns=$columns target=${computeAllAppsTargetWidth(target, columns)} " +
+        logWarn(module, "all-apps apply columns=$columns target=${computeAllAppsTargetWidth(recycler)} " +
             "host=${host?.width} recycler=${recycler.width} children=${(recycler as? ViewGroup)?.childCount}")
         logAllAppsTypes(module, recycler)
     }
@@ -617,7 +635,7 @@ object SidebarColumnsHook : BaseHook() {
                     }
                     val panel = allAppsHosts[view]?.get()
                     if (panel != null) ensureAllAppsLayout(panel, view, cols)
-                    else repositionAllAppsItems(view, cols)
+                    else ensureAllAppsPanelLayout(module, view, cols)
                 }
                 result
             }
@@ -710,32 +728,59 @@ object SidebarColumnsHook : BaseHook() {
     }
 
     /**
-     * 计算应用面板的目标宽度：4 格 × 单格宽度 + 两侧留白，
-     * 上限为「父容器宽度 − 侧边栏宽度 − 留白」，保证不顶出屏幕边缘。
+     * 全部应用面板的目标宽度：内外屏统一按 [ALL_APPS_IDEAL_WIDTH_DP]，
+     * 只用当前屏真实可用宽度（屏宽 − 侧边栏容器宽 − 宿主左右外边距）做上限。
      *
-     * 只依赖父容器宽度，不读 host/host.width —— 面板刚 attach 时自身宽度是 0，
-     * 依赖它会导致第一帧按 0 计算，表现为“先窄后宽”。
+     * 不能用 TurboLayout.width 或面板自身当前宽度算上限：这两个值在展开动画
+     * 过程中是上一帧/半展开状态，会导致第一帧按旧屏宽算出 460dp，把外屏顶出去。
      */
-    private fun computeAllAppsTargetWidth(host: View, columns: Int): Int {
-        val context = host.context ?: return 0
-        val metrics = context.resources?.displayMetrics ?: return 0
+    private fun computeAllAppsTargetWidth(recycler: View): Int {
+        val metrics = recycler.resources?.displayMetrics ?: return 0
         val density = metrics.density.takeIf { it > 0f } ?: return 0
-        val parent = host.parent as? ViewGroup
-        val parentWidth = parent?.width?.takeIf { it > 0 } ?: metrics.widthPixels
-        val gap = (12f * density).roundToInt()
-        val cell = (96f * density).roundToInt()
-        val wanted = columns * cell + gap * 2
-        var dockWidth = 0
-        if (parent != null) {
-            for (index in 0 until parent.childCount) {
-                val child = parent.getChildAt(index) ?: continue
-                if (child === host) continue
-                if (dockClass?.isInstance(child) == true) dockWidth = maxOf(dockWidth, child.width)
-            }
+        val wanted = (ALL_APPS_IDEAL_WIDTH_DP * density).roundToInt()
+        val turbo = turboOf(recycler) ?: return wanted
+        val dockWidth = runCatching {
+            turbo.javaClass.getMethod("getDockContainerWidth").invoke(turbo) as? Int
+        }.getOrNull()?.takeIf { it > 0 } ?: targetWidth(recycler.context, COLUMN_COUNT)
+        val margin = (ALL_APPS_SIDE_MARGIN_DP * density).roundToInt()
+        val available = metrics.widthPixels - dockWidth - margin * 2
+        return if (available > 0) minOf(wanted, available) else wanted
+    }
+
+    /**
+     * 全部应用面板内容容器：RecyclerView 父链上、TurboLayout 直接子面板里的那一层。
+     *
+     * 当前 ROM 的面板根 View 是 `com.miui.dock.allapps.y`（宿主会改名），它把
+     * 实际宽度写在内部 rootView 上，而不是自己身上。所以按结构找：越过 TurboLayout
+     * 下面那一层面板根，取通往 RecyclerView 的直接子 View，宽度写在这一层。
+     */
+    private fun allAppsPanelContent(recycler: View): View? {
+        val turbo = turboClass ?: return null
+        var current: View = recycler
+        var contentBelowPanel: View? = null
+        var depth = 0
+        while (depth++ < MAX_PARENT_DEPTH) {
+            val parent = current.parent as? View ?: return null
+            if (turbo.isInstance(parent)) return contentBelowPanel ?: current
+            contentBelowPanel = current
+            current = parent
         }
-        if (dockWidth <= 0) dockWidth = targetWidth(context, COLUMN_COUNT)
-        val limit = parentWidth - dockWidth - gap * 2
-        return if (limit > 0) minOf(wanted, limit) else wanted
+        return null
+    }
+
+    /** 按当前屏宽度把整个全部应用面板（内容根、中间容器、RecyclerView）一次对齐。 */
+    private fun ensureAllAppsPanelLayout(module: XposedModule, recycler: View, columns: Int) {
+        val content = allAppsPanelContent(recycler) ?: return
+        val before = content.layoutParams?.width
+        ensureAllAppsLayout(content, recycler, columns)
+        val after = content.layoutParams?.width
+        if (before != after) {
+            log(
+                module,
+                "all-apps width=$before->$after recyclerW=${recycler.width} " +
+                    "screen=${recycler.resources?.displayMetrics?.widthPixels}x${recycler.resources?.displayMetrics?.heightPixels}",
+            )
+        }
     }
 
     /**
@@ -745,7 +790,7 @@ object SidebarColumnsHook : BaseHook() {
      * 那一帧列表还没变宽，图标会继续挤在窄宽度里。
      */
     private fun ensureAllAppsLayout(host: View, recycler: View, columns: Int) {
-        val target = computeAllAppsTargetWidth(host, columns)
+        val target = computeAllAppsTargetWidth(recycler)
         if (target <= 0) return
         val hostParams = host.layoutParams
         if (hostParams != null && hostParams.width != target) {

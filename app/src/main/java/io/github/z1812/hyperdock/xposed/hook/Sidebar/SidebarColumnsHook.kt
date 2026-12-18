@@ -67,13 +67,13 @@ object SidebarColumnsHook : BaseHook() {
     private const val ALL_APPS_PANEL_COLUMNS = 4
 
     /**
-     * 全部应用面板的理想宽度（dp）。
+     * 全部应用面板宽度（px）。
      *
-     * 保持宿主折叠屏面板原本的 460dp 宽度；四列在 460dp 下排布宽松，接近
-     * 旧版本在屏幕上的观感。外屏放不下时由当前屏真实可用宽度收窄，
-     * 避免 460dp 直接把面板顶出屏幕。
+     * 外屏 460dp 适配后是 841px，图标间距还稍宽；收到 800px 后四列间距更紧凑。
+     * 内外屏都用同一个像素宽度，保证两块屏上的面板尺寸完全一致。
+     * 仅当当前屏可用宽度不足 800px 时再按可用宽度收窄。
      */
-    private const val ALL_APPS_IDEAL_WIDTH_DP = 460f
+    private const val ALL_APPS_PANEL_WIDTH_PX = 800
     /** TurboLayout 给面板留的左右外边距（宿主 dp_8）。 */
     private const val ALL_APPS_SIDE_MARGIN_DP = 8f
 
@@ -727,7 +727,7 @@ object SidebarColumnsHook : BaseHook() {
     }
 
     /**
-     * 全部应用面板的目标宽度：内外屏统一按 [ALL_APPS_IDEAL_WIDTH_DP]，
+     * 全部应用面板的目标宽度：内外屏统一按 [ALL_APPS_PANEL_WIDTH_PX]，
      * 只用当前屏真实可用宽度（屏宽 − 侧边栏容器宽 − 宿主左右外边距）做上限。
      *
      * 不能用 TurboLayout.width 或面板自身当前宽度算上限：这两个值在展开动画
@@ -736,7 +736,7 @@ object SidebarColumnsHook : BaseHook() {
     private fun computeAllAppsTargetWidth(recycler: View): Int {
         val metrics = recycler.resources?.displayMetrics ?: return 0
         val density = metrics.density.takeIf { it > 0f } ?: return 0
-        val wanted = (ALL_APPS_IDEAL_WIDTH_DP * density).roundToInt()
+        val wanted = ALL_APPS_PANEL_WIDTH_PX
         val turbo = turboOf(recycler) ?: return wanted
         val dockWidth = runCatching {
             turbo.javaClass.getMethod("getDockContainerWidth").invoke(turbo) as? Int

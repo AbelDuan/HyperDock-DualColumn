@@ -69,12 +69,11 @@ object SidebarColumnsHook : BaseHook() {
     /**
      * 全部应用面板的理想宽度（dp）。
      *
-     * 宿主给手机模式的宽度是 dp_285；四列（48dp 图标 + 两侧 10dp 内边距）在
-     * 这个宽度里正好排满。宿主会按屏幕形态在 285/460/553dp 之间切换，导致
-     * 内外屏宽度跳变，外屏 460dp 还会顶出屏幕，所以这里统一用 285dp，
-     * 只用当前屏的真实可用宽度做上限。
+     * 保持宿主折叠屏面板原本的 460dp 宽度；四列在 460dp 下排布宽松，接近
+     * 旧版本在屏幕上的观感。外屏放不下时由当前屏真实可用宽度收窄，
+     * 避免 460dp 直接把面板顶出屏幕。
      */
-    private const val ALL_APPS_IDEAL_WIDTH_DP = 285f
+    private const val ALL_APPS_IDEAL_WIDTH_DP = 460f
     /** TurboLayout 给面板留的左右外边距（宿主 dp_8）。 */
     private const val ALL_APPS_SIDE_MARGIN_DP = 8f
 

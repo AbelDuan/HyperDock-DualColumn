@@ -4,6 +4,8 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -67,6 +69,8 @@ object SidebarBackHook : BaseHook() {
 
     private const val MAX_VIEW_DEPTH = 12
     private const val MAX_CHILDREN = 64
+    private const val IME_POLL_MS = 200L
+    private const val IME_POLL_ZERO_LIMIT = 6
 
     /** 已确认属于侧边栏的窗口实例。 */
     @Volatile private var dockView: View? = null
@@ -87,6 +91,49 @@ object SidebarBackHook : BaseHook() {
     @Volatile private var imeHeight = 0
     /** 当前施加在浮层根上的上移量（px）。 */
     @Volatile private var appliedImeShift = 0
+
+    /** IME 显示期间轮询一次高度；键盘收起后 insets 不一定再回调，必须主动发现并复位。 */
+    private val imeHandler = Handler(Looper.getMainLooper())
+    private var imePolling = false
+    private var imePollModule: XposedModule? = null
+    private var imeZeroTicks = 0
+    private val imePollRunnable = object : Runnable {
+        override fun run() {
+            if (!imePolling) return
+            val module = imePollModule ?: return
+            if (!expanded) {
+                imePolling = false
+                return
+            }
+            val height = probeImeHeight(module, verbose = false)
+            if (height > 0) {
+                imeZeroTicks = 0
+                if (height != imeHeight) {
+                    log(module, "ime poll height=$height")
+                    imeHeight = height
+                }
+                applyImeShift(module, height)
+                imeHandler.postDelayed(this, IME_POLL_MS)
+            } else if (imeHeight > 0) {
+                log(module, "ime poll hidden")
+                imeHeight = 0
+                applyImeShift(module, 0)
+                imePolling = false
+            } else {
+                // 刚点搜索框时键盘可能还没出现；给 IME 一点启动时间再放弃。
+                imeZeroTicks++
+                if (imeZeroTicks >= IME_POLL_ZERO_LIMIT) {
+                    if (appliedImeShift > 0) {
+                        log(module, "ime poll no keyboard, clear pre-lift")
+                        applyImeShift(module, 0)
+                    }
+                    imePolling = false
+                } else {
+                    imeHandler.postDelayed(this, IME_POLL_MS)
+                }
+            }
+        }
+    }
 
     /** 两侧文本互相回写期间置位，避免递归。 */
     private val syncing = AtomicBoolean(false)
@@ -503,6 +550,7 @@ object SidebarBackHook : BaseHook() {
     private fun onImeHeightChanged(module: XposedModule, height: Int) {
         imeHeight = height
         log(module, "ime insets height=$height")
+        if (height > 0) startImePolling(module) else stopImePolling()
         val root = dockWindowRoot ?: return
         root.post { applyImeShift(module, height) }
         // 面板刚展开时可能还没量到边界，稍后再补一次。
@@ -516,6 +564,7 @@ object SidebarBackHook : BaseHook() {
     /** 开始搜索时若 IME 高度尚未上报，先把面板顶到状态栏下方的安全位置。 */
     private fun ensureSearchPanelVisible(module: XposedModule) {
         val root = dockWindowRoot ?: return
+        startImePolling(module)
         if (imeHeight > 0) {
             applyImeShift(module, imeHeight)
             return
@@ -546,6 +595,30 @@ object SidebarBackHook : BaseHook() {
      */
     private fun checkImeNow(module: XposedModule) {
         if (!expanded) return
+        val height = probeImeHeight(module, verbose = true)
+        // 搜索时已做预抬升、IME 还没上报高度：不要把预抬升误当成键盘已收起；
+        // 真正一直没等到键盘的情况由轮询计时后复位。
+        if (height <= 0 && imeHeight <= 0 && appliedImeShift > 0) return
+        imeHeight = height
+        if (height > 0) startImePolling(module)
+        applyImeShift(module, height)
+    }
+
+    private fun startImePolling(module: XposedModule) {
+        imePollModule = module
+        if (imePolling) return
+        imePolling = true
+        imeZeroTicks = 0
+        imeHandler.removeCallbacks(imePollRunnable)
+        imeHandler.postDelayed(imePollRunnable, IME_POLL_MS)
+    }
+
+    private fun stopImePolling() {
+        imePolling = false
+        imeHandler.removeCallbacks(imePollRunnable)
+    }
+
+    private fun probeImeHeight(module: XposedModule, verbose: Boolean): Int {
         val kw = keyWindow
         val root = dockWindowRoot
         var height = 0
@@ -575,15 +648,14 @@ object SidebarBackHook : BaseHook() {
                 source = "frame"
             }
         }
-        log(
-            module,
-            "ime probe source=$source height=$height frameIme=$frameIme " +
-                "keyVis=${keyInsets?.isVisible(WindowInsets.Type.ime())}",
-        )
-        // 搜索时先做过预抬升、IME 还没上报高度：不要把预抬升误当成“键盘已收起”。
-        if (height <= 0 && imeHeight <= 0 && appliedImeShift > 0) return
-        imeHeight = height
-        applyImeShift(module, height)
+        if (verbose) {
+            log(
+                module,
+                "ime probe source=$source height=$height frameIme=$frameIme " +
+                    "keyVis=${keyInsets?.isVisible(WindowInsets.Type.ime())}",
+            )
+        }
+        return height
     }
 
     private fun applyImeShift(module: XposedModule, height: Int) {
@@ -632,6 +704,7 @@ object SidebarBackHook : BaseHook() {
     }
 
     private fun resetImeShift() {
+        stopImePolling()
         val root = dockWindowRoot ?: return
         if (appliedImeShift != 0 || root.translationY != 0f) {
             root.translationY = 0f

@@ -28,6 +28,7 @@ import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * 侧边栏的「返回键收起」与「搜索框输入代理」。
@@ -241,6 +242,7 @@ object SidebarBackHook : BaseHook() {
         if (dockWindowRoot !== view) {
             resetImeShift()
             dockWindowRoot = view
+            log(module, "dock window root=${view.javaClass.name}")
         }
         dockView = view
         expanded = fullBleed
@@ -276,6 +278,10 @@ object SidebarBackHook : BaseHook() {
             view.post { applyImeShift(module, imeHeight) }
             view.postDelayed({ applyImeShift(module, imeHeight) }, 300L)
         }
+        // 侧栏重新展开时输入法可能已经弹着（新辅助窗口尚未成为 IME 目标），
+        // 主动探测几次当前 IME 高度。
+        scheduleImeCheck(module, view, 120L)
+        scheduleImeCheck(module, view, 420L)
     }
 
     /**
@@ -412,6 +418,9 @@ object SidebarBackHook : BaseHook() {
             }
         }
         view.edit.requestFocus()
+        // 键盘可能稍后才上报 insets；先按屏幕安全区把面板抬到键盘上方，
+        // 避免低锚点呼出的侧栏在键盘弹出瞬间整块被盖住。
+        ensureSearchPanelVisible(module)
         val imm = view.context.getSystemService(InputMethodManager::class.java)
         if (imm == null) {
             logWarn(module, "InputMethodManager unavailable")
@@ -421,6 +430,8 @@ object SidebarBackHook : BaseHook() {
             imm.showSoftInput(view.edit, InputMethodManager.SHOW_IMPLICIT)
         }.getOrDefault(false)
         log(module, "search input proxy: showSoftInput=$shown")
+        scheduleImeCheck(module, view, 150L)
+        scheduleImeCheck(module, view, 450L)
     }
 
     private fun hideProxyIme(module: XposedModule) {
@@ -491,10 +502,88 @@ object SidebarBackHook : BaseHook() {
     /** 输入法可见性/高度变化：把整个侧栏抬到 IME 上方或恢复原位。 */
     private fun onImeHeightChanged(module: XposedModule, height: Int) {
         imeHeight = height
+        log(module, "ime insets height=$height")
         val root = dockWindowRoot ?: return
         root.post { applyImeShift(module, height) }
         // 面板刚展开时可能还没量到边界，稍后再补一次。
         root.postDelayed({ applyImeShift(module, height) }, 250L)
+    }
+
+    private fun scheduleImeCheck(module: XposedModule, anchor: View, delayMs: Long) {
+        anchor.postDelayed({ checkImeNow(module) }, delayMs)
+    }
+
+    /** 开始搜索时若 IME 高度尚未上报，先把面板顶到状态栏下方的安全位置。 */
+    private fun ensureSearchPanelVisible(module: XposedModule) {
+        val root = dockWindowRoot ?: return
+        if (imeHeight > 0) {
+            applyImeShift(module, imeHeight)
+            return
+        }
+        root.translationY = 0f
+        appliedImeShift = 0
+        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen() ?: return
+        val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
+        if (bounds.bottom <= (screenHeight * 0.55f).toInt()) return
+        val density = root.resources.displayMetrics.density
+        val topInset = runCatching {
+            root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0
+        }.getOrDefault(0)
+        val targetTop = topInset + (12f * density).roundToInt()
+        val shift = (bounds.top - targetTop).coerceAtLeast(0)
+        if (shift > 0) {
+            root.translationY = -shift.toFloat()
+            appliedImeShift = shift
+            log(module, "search lift=$shift panel=${bounds.top}..${bounds.bottom} screenH=$screenHeight")
+        }
+    }
+
+    /**
+     * 主动探测 IME 高度。
+     *
+     * 侧栏重新展开时键盘可能已经弹着，但新加的辅助窗口还没拿到 IME 目标，
+     * 此时收不到 ime insets；依次尝试辅助窗口 / 侧栏窗口的 insets 和可见区域。
+     */
+    private fun checkImeNow(module: XposedModule) {
+        if (!expanded) return
+        val kw = keyWindow
+        val root = dockWindowRoot
+        var height = 0
+        var source = "none"
+        val keyInsets = kw?.rootWindowInsets
+        if (keyInsets != null && keyInsets.isVisible(WindowInsets.Type.ime())) {
+            height = keyInsets.getInsets(WindowInsets.Type.ime()).bottom
+            source = "key"
+        }
+        if (height <= 0) {
+            val rootInsets = root?.rootWindowInsets
+            if (rootInsets != null && rootInsets.isVisible(WindowInsets.Type.ime())) {
+                height = rootInsets.getInsets(WindowInsets.Type.ime()).bottom
+                source = "dock"
+            }
+        }
+        var frameIme = 0
+        val frameView = kw ?: root
+        if (frameView != null) {
+            val frame = android.graphics.Rect()
+            frameView.getWindowVisibleDisplayFrame(frame)
+            val screenHeight = frameView.resources.displayMetrics.heightPixels
+            frameIme = (screenHeight - frame.bottom).coerceAtLeast(0)
+            if (frameIme > 0 && frameIme < 400) frameIme = 0 // 只有导航栏，不算 IME
+            if (height <= 0 && frameIme > 0) {
+                height = frameIme
+                source = "frame"
+            }
+        }
+        log(
+            module,
+            "ime probe source=$source height=$height frameIme=$frameIme " +
+                "keyVis=${keyInsets?.isVisible(WindowInsets.Type.ime())}",
+        )
+        // 搜索时先做过预抬升、IME 还没上报高度：不要把预抬升误当成“键盘已收起”。
+        if (height <= 0 && imeHeight <= 0 && appliedImeShift > 0) return
+        imeHeight = height
+        applyImeShift(module, height)
     }
 
     private fun applyImeShift(module: XposedModule, height: Int) {
@@ -508,14 +597,20 @@ object SidebarBackHook : BaseHook() {
         root.translationY = 0f
         appliedImeShift = 0
         if (height <= 0) {
+            log(module, "ime shift probe height=$height prev=$previous")
             if (previous != 0) log(module, "ime shift cleared")
             return
         }
-        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen() ?: return
+        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen()
+        if (bounds == null) {
+            log(module, "ime shift probe height=$height bounds=null prev=$previous")
+            return
+        }
         val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
         val imeTop = screenHeight - height
         val need = bounds.bottom - imeTop
         if (need <= 0) {
+            log(module, "ime shift probe height=$height bounds=${bounds.top}..${bounds.bottom} need=$need")
             if (previous != 0) log(module, "ime shift cleared")
             return
         }

@@ -151,7 +151,7 @@ Made with ❤️ for HyperOS users
 
 - 上游：`git remote add upstream https://github.com/1812z/HyperDock`，`git fetch upstream && git rebase upstream/main`。
 - 冲突面集中在 `xposed/hook/Sidebar/`（`SidebarColumnsHook`、`SidebarDefaultExpandHook`、`SidebarShortcutController`）、`xposed/HyperDockModule.kt`、`PrefKeys.kt` 与 `compose/page/settings/`。
-- 版本号跟上游走：`appVersionName = <上游基线>-fork.<n>`（当前 `1.2.0-fork.1`，上游 release 为 v1.2），上游升级只改前缀，fork 迭代只加 `n`。`appVersionCode` 只增不减（否则装不上旧版本机器）。`UpdateService` 比较版本时按数字三段取值，`-fork.n` 后缀不影响判断。
+- 版本号跟上游走：`appVersionName = <上游基线>-fork.<n>`（当前 `1.2.0-fork.2`，上游 release 为 v1.2），上游升级只改前缀，fork 迭代只加 `n`。`appVersionCode` 只增不减（否则装不上旧版本机器）。`UpdateService` 比较版本时按数字三段取值，`-fork.n` 后缀不影响判断。
 - 每次发布：改 `gradle.properties`（`appVersionName`/`appVersionCode`）与 `.github/workflows/build.yml` 里同名参数，push `main` 即出包。
 
 ## 本仓库改动：系统应用过滤与应用排序

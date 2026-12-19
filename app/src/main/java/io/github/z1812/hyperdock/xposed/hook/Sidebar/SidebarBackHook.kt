@@ -524,7 +524,7 @@ object SidebarBackHook : BaseHook() {
         appliedImeShift = 0
         val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen() ?: return
         val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
-        if (bounds.bottom <= (screenHeight * 0.55f).toInt()) return
+        if (bounds.bottom <= (screenHeight * 0.75f).toInt()) return
         val density = root.resources.displayMetrics.density
         val topInset = runCatching {
             root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0

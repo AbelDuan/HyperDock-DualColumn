@@ -12,6 +12,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -78,6 +79,13 @@ object SidebarBackHook : BaseHook() {
     /** 面板自己的搜索框（宿主视图），输入文字要同步回它。 */
     @Volatile private var dockEdit: EditText? = null
     private var watchedDockEdit: EditText? = null
+
+    /** 侧边栏浮层根 View；输入法弹出时整体上移，避免盖住搜索界面。 */
+    @Volatile private var dockWindowRoot: View? = null
+    /** 输入法上报的可见高度（px），0 表示未弹出。 */
+    @Volatile private var imeHeight = 0
+    /** 当前施加在浮层根上的上移量（px）。 */
+    @Volatile private var appliedImeShift = 0
 
     /** 两侧文本互相回写期间置位，避免递归。 */
     private val syncing = AtomicBoolean(false)
@@ -151,16 +159,37 @@ object SidebarBackHook : BaseHook() {
         }
         method.isAccessible = true
         module.hook(method).intercept { chain ->
-            val target = dockEdit
-            if (target != null && chain.thisObject === target && expanded && backToCloseEnabled()) {
+            val view = chain.thisObject as? EditText
+            if (view != null && expanded && backToCloseEnabled() &&
+                (view === dockEdit || (isSearchEdit(view) && isInsideDock(view)))
+            ) {
                 val event = chain.args.getOrNull(0) as? MotionEvent
                 if (event != null && event.actionMasked == MotionEvent.ACTION_UP) {
-                    target.post { beginImeProxy(module) }
+                    // 宿主切到搜索态时会重建搜索框；点新实例时重新绑定，避免
+                    // dockEdit 仍指向旧实例，点搜索框不触发输入法代理。
+                    if (view !== dockEdit) resolveSearchField(module, view)
+                    view.post { beginImeProxy(module) }
                 }
             }
             chain.proceed()
         }
         log(module, "search field touch hook installed")
+    }
+
+    private fun isSearchEdit(view: EditText): Boolean =
+        view.id != View.NO_ID && runCatching {
+            view.resources.getResourceEntryName(view.id)
+        }.getOrNull() == SEARCH_EDIT_ID_NAME
+
+    private fun isInsideDock(view: View): Boolean {
+        val root = dockView ?: return false
+        var current: View? = view
+        var depth = 0
+        while (current != null && depth++ < MAX_VIEW_DEPTH * 2) {
+            if (current === root) return true
+            current = current.parent as? View
+        }
+        return false
     }
 
     // ── 窗口监听：跟随侧边栏展开/收起增减辅助窗口 ─────────────────────────────
@@ -209,9 +238,15 @@ object SidebarBackHook : BaseHook() {
             params.height == ViewGroup.LayoutParams.MATCH_PARENT
         if (!isDockWindow(view, fullBleed)) return
 
+        if (dockWindowRoot !== view) {
+            resetImeShift()
+            dockWindowRoot = view
+        }
         dockView = view
         expanded = fullBleed
         if (!fullBleed) {
+            resetImeShift()
+            dockWindowRoot = null
             removeKeyWindow(module)
             return
         }
@@ -236,6 +271,11 @@ object SidebarBackHook : BaseHook() {
         ensureKeyWindow(module, view)
         // 解析面板里的搜索框（找到一次后不再遍历；重建窗口时会清空重找）。
         if (dockEdit == null) resolveSearchField(module, view)
+        // 侧栏打开时输入法已经弹着（例如前台 App 正在打字），补一次上移。
+        if (imeHeight > 0) {
+            view.post { applyImeShift(module, imeHeight) }
+            view.postDelayed({ applyImeShift(module, imeHeight) }, 300L)
+        }
     }
 
     /**
@@ -423,13 +463,20 @@ object SidebarBackHook : BaseHook() {
             .onSuccess {
                 keyWindow = view
                 dockEdit = null
+                view.onImeHeight = { height -> onImeHeightChanged(module, height) }
                 log(module, "back-key window added")
                 dockRoot.post { resolveSearchField(module, dockRoot) }
+                view.requestApplyInsets()
+                view.post {
+                    view.rootWindowInsets?.let { view.dispatchApplyWindowInsets(it) }
+                }
             }
             .onFailure { logWarn(module, "add back-key window failed: ${it.message}") }
     }
 
     private fun removeKeyWindow(module: XposedModule) {
+        resetImeShift()
+        imeHeight = 0
         val view = keyWindow ?: return
         hideProxyIme(module)
         keyWindow = null
@@ -441,11 +488,70 @@ object SidebarBackHook : BaseHook() {
         }.onFailure { logWarn(module, "remove back-key window failed: ${it.message}") }
     }
 
+    /** 输入法可见性/高度变化：把整个侧栏抬到 IME 上方或恢复原位。 */
+    private fun onImeHeightChanged(module: XposedModule, height: Int) {
+        imeHeight = height
+        val root = dockWindowRoot ?: return
+        root.post { applyImeShift(module, height) }
+        // 面板刚展开时可能还没量到边界，稍后再补一次。
+        root.postDelayed({ applyImeShift(module, height) }, 250L)
+    }
+
+    private fun applyImeShift(module: XposedModule, height: Int) {
+        val root = dockWindowRoot ?: return
+        if (!expanded) {
+            resetImeShift()
+            return
+        }
+        val previous = appliedImeShift
+        // 先把这次加上的位移去掉，再按当前布局坐标重新计算。
+        root.translationY = 0f
+        appliedImeShift = 0
+        if (height <= 0) {
+            if (previous != 0) log(module, "ime shift cleared")
+            return
+        }
+        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen() ?: return
+        val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
+        val imeTop = screenHeight - height
+        val need = bounds.bottom - imeTop
+        if (need <= 0) {
+            if (previous != 0) log(module, "ime shift cleared")
+            return
+        }
+        val topInset = runCatching {
+            root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0
+        }.getOrDefault(0)
+        val maxShift = (bounds.top - topInset).coerceAtLeast(0)
+        val shift = minOf(need, maxShift)
+        if (shift > 0) {
+            root.translationY = -shift.toFloat()
+            appliedImeShift = shift
+        }
+        if (shift != previous) {
+            log(
+                module,
+                "ime shift=$shift imeH=$height panel=${bounds.top}..${bounds.bottom} screenH=$screenHeight",
+            )
+        }
+    }
+
+    private fun resetImeShift() {
+        val root = dockWindowRoot ?: return
+        if (appliedImeShift != 0 || root.translationY != 0f) {
+            root.translationY = 0f
+        }
+        appliedImeShift = 0
+    }
+
     /**
      * 1×1 的辅助窗口：可聚焦（接 BACK 与输入法）、不可触摸（不挡任何点击）。
      * 里面嵌一个同尺寸的隐藏 EditText，专门当输入法的连接目标。
      */
     private class KeyCatcherView(context: Context, private val module: XposedModule) : FrameLayout(context) {
+        var onImeHeight: ((Int) -> Unit)? = null
+        private var lastImeHeight = -1
+
         val edit: EditText = EditText(context).apply {
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
@@ -461,6 +567,16 @@ object SidebarBackHook : BaseHook() {
             isFocusable = true
             isFocusableInTouchMode = true
             addView(edit, LayoutParams(1, 1))
+        }
+
+        override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+            val visible = insets.isVisible(WindowInsets.Type.ime())
+            val height = if (visible) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+            if (height != lastImeHeight) {
+                lastImeHeight = height
+                onImeHeight?.invoke(height)
+            }
+            return super.onApplyWindowInsets(insets)
         }
 
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {

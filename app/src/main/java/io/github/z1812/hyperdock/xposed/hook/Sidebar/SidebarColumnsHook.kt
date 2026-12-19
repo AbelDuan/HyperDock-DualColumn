@@ -3,6 +3,7 @@ package io.github.z1812.hyperdock.xposed.hook.Sidebar
 import android.app.Application
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Rect
 import io.github.z1812.hyperdock.xposed.LogUtil as Log
 import android.view.View
 import android.view.ViewGroup
@@ -172,6 +173,8 @@ object SidebarColumnsHook : BaseHook() {
     private val allAppsHosts = Collections.synchronizedMap(WeakHashMap<View, WeakReference<View>>())
     /** 全部应用面板容器被我们改过的宽度，用来识别“旧目标宽度”的兄弟背景。 */
     private val allAppsWidths = Collections.synchronizedMap(WeakHashMap<View, Int>())
+    /** 最近一次落位的全部应用面板根视图（y），输入法遮挡时用来量它的屏幕位置。 */
+    @Volatile private var lastAllAppsPanel: WeakReference<View>? = null
 
     /** 自己调用 setLayoutManager 期间置位，避免被自己的 hook 再拦截一次。 */
     private val selfSetting = ThreadLocal<Boolean>()
@@ -770,6 +773,7 @@ object SidebarColumnsHook : BaseHook() {
     /** 按当前屏宽度把整个全部应用面板（内容根、中间容器、RecyclerView）一次对齐。 */
     private fun ensureAllAppsPanelLayout(module: XposedModule, recycler: View, columns: Int) {
         val content = allAppsPanelContent(recycler) ?: return
+        (content.parent as? View)?.let { lastAllAppsPanel = WeakReference(it) }
         val before = content.layoutParams?.width
         ensureAllAppsLayout(content, recycler, columns)
         val after = content.layoutParams?.width
@@ -780,6 +784,36 @@ object SidebarColumnsHook : BaseHook() {
                     "screen=${recycler.resources?.displayMetrics?.widthPixels}x${recycler.resources?.displayMetrics?.heightPixels}",
             )
         }
+    }
+
+    /**
+     * 当前可见的全部应用面板在屏幕上的矩形。
+     *
+     * 搜索框弹出输入法后，需要把整个面板抬到 IME 上方，这里给输入法代理提供
+     * 实测的面板上下边界（包含宿主给面板加的边距），不用猜 dp。
+     */
+    internal fun allAppsPanelBoundsOnScreen(): Rect? {
+        val turbo = turboClass ?: return null
+        val recycler = allAppsRecycler()
+        var panel: View? = null
+        if (recycler != null) {
+            var current: View = recycler
+            var depth = 0
+            while (depth++ < MAX_PARENT_DEPTH) {
+                val parent = current.parent as? View ?: break
+                if (turbo.isInstance(parent)) {
+                    panel = current
+                    break
+                }
+                current = parent
+            }
+        }
+        if (panel == null) panel = lastAllAppsPanel?.get()
+        val view = panel ?: return null
+        if (!view.isAttachedToWindow || !view.isShown || view.width <= 0 || view.height <= 0) return null
+        val location = IntArray(2)
+        view.getLocationOnScreen(location)
+        return Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
     }
 
     /**

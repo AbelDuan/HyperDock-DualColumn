@@ -194,3 +194,26 @@ Made with ❤️ for HyperOS users
 - 只改应用面板自身的宽度和 item 宽度，不动 TurboLayout/侧边栏兄弟节点，保证侧边栏贴边。
 - 侧边栏滑出默认展开全部应用；检测到音频/视频/会议/游戏等工具箱面板时跳过。
 - 一次性迁移把 `sidebar_expand_all_apps` 打开；用户之后仍可在设置里关闭。
+
+### 场景工具箱自动展开（视频 / 会议 / 通话）
+
+- 安全中心 14.2.1（HyperOS 4.0.100）把视频、会议/通话场景的功能箱收进 dock 的「场景按钮」：
+  `TurboLayout` 的 `toolboxEntry` 模式会在 `l()` 里只保留 `R`（boxView）不挂载，等用户点按钮
+  （`DockWindowManager.I1` → `f0()/g0(true)`）才展开。只隐藏场景入口弹窗后，用户手动滑出侧边栏
+  只看到这个按钮，看不到杜比/视频工具箱等内容。
+- 侧边栏滑出时在 `SidebarDefaultExpandHook` 的两个打开入口（`e.H` 六参静态方法与 `e.G`
+  NewDock transform）调用 `queueSceneToolboxExpand`：
+  1. 从 `q.h` 取 `TurboLayout`，用已解析的 dock 类型标签 `pa.a.b()` 排除普通 Dock
+     （`DockAssistantView`）与 `DefaultAssistantView`；
+  2. `W()`（`toolboxEntryVisible`）为真且 `X()`（已展开）为假时，反射调用宿主自身的
+     `setPendingToolboxExpand(true)`；
+  3. 侧边栏打开动画结束时宿主在 `ub.n0.c` → `TurboLayout.x()` 消费该标记，post `k2` → `f0()` →
+     `g0(true)` 自动展开场景工具箱，效果等同自动点了场景按钮。
+- 宿主的展开前检查（已 attach、未在动画中、未展开、外屏遮蔽）仍全部生效；普通全部应用展开、
+  游戏（`FloatAssistantView` 直接挂 box）与未启用 `toolboxEntry` 的旧布局走原路径。
+- 排查：`logcat | grep 'HyperDock\[SidebarExpand\]'` 应出现
+  `scene dock VtbAssistantView: toolbox expand queued`；
+  `logcat -s TurboLayout` 随后出现 `toolboxEntry expand: start enter anim`。
+  若后续安全中心更新后日志出现 `setPendingToolboxExpand unavailable` 或 `W/X` 相关跳过，
+  说明混淆名变化，需要按新 APK 重新定位这三个入口。
+- 相关文件：`xposed/hook/Sidebar/SidebarDefaultExpandHook.kt`。

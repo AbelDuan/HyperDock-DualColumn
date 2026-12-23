@@ -82,12 +82,15 @@ object SidebarDefaultExpandHook : BaseHook() {
             val result = chain.proceed()
             // 每次打开都标记「提交后定位到最近应用」，由列表注入方在数据到位时滚一次。
             if (opening) SidebarShortcutController.notifySidebarOpened()
+            val sceneToolbox = opening && chain.args.firstOrNull()?.let {
+                queueSceneToolboxExpand(module, it)
+            } == true
             if (opening && !autoExpandEnabled()) {
                 log(module, "expand skipped: enabled=" +
                     ConfigManager.getBoolean(PREF_ENABLED, true) +
                     " toolbox=${SidebarColumnsHook.boxPanelVisible()}")
             }
-            if (opening && autoExpandEnabled() && expandAttempted.compareAndSet(false, true)) {
+            if (opening && !sceneToolbox && autoExpandEnabled() && expandAttempted.compareAndSet(false, true)) {
                 val wrapper = chain.args.firstOrNull() ?: return@intercept result
                 val panel = findPanelLayout(wrapper)
                 if (panel != null) {
@@ -145,6 +148,12 @@ object SidebarDefaultExpandHook : BaseHook() {
                     log(module, "NewDock transform open")
                     sidebarOpen.set(true)
                     SidebarShortcutController.notifySidebarOpened()
+                    // 视频/会议/通话场景的侧栏把各自工具箱折叠在场景按钮里。
+                    // 打开动画一开始就挂上 pending 标记，宿主在动画结束消费它并展开工具箱。
+                    if (queueSceneToolboxExpand(module, wrapper)) {
+                        log(module, "scene toolbox queued; skip all-apps expand")
+                        return@runCatching
+                    }
                     if (SidebarColumnsHook.allAppsPanelOpened()) {
                         log(module, "expand skipped: panel already open")
                         return@runCatching
@@ -447,14 +456,60 @@ object SidebarDefaultExpandHook : BaseHook() {
         }
     }
 
-    /** 侧边栏类型是否为普通 Dock（dockType == 4），避免影响游戏/视频模式。 */
-    private fun isNormalDock(turbo: Any): Boolean {
+    /** 当前侧栏的场景类型名称（pa.a 类型状态里的字符串标签）。 */
+    private fun dockTypeLabel(turbo: Any): String? {
         val accessor = generateSequence(turbo.javaClass as Class<*>?) { it.superclass }
-            .firstNotNullOfOrNull { dockTypeAccessors[it] } ?: return false
+            .firstNotNullOfOrNull { dockTypeAccessors[it] } ?: return null
         return runCatching {
-            val state = accessor.first.get(turbo) ?: return@runCatching false
-            accessor.second.invoke(state) == "DockAssistantView"
-        }.getOrDefault(false)
+            val state = accessor.first.get(turbo) ?: return@runCatching null
+            accessor.second.invoke(state) as? String
+        }.getOrNull()
+    }
+
+    /** 侧边栏类型是否为普通 Dock（dockType == 4），避免影响游戏/视频模式。 */
+    private fun isNormalDock(turbo: Any): Boolean = dockTypeLabel(turbo) == "DockAssistantView"
+
+    /**
+     * 视频/会议/通话等场景的 dock 会把场景工具箱折叠成 dock 上的「场景按钮」
+     * （`toolboxEntry`），原生需要用户点一下才展开。
+     *
+     * 侧边栏滑出时给宿主挂上它自己的 pending 标记 `setPendingToolboxExpand(true)`：
+     * 打开动画结束的消费点（`consumePendingToolboxExpand`）会调用内部展开方法，
+     * 等效于自动点了场景按钮。带工具箱且 `W()`（toolboxEntryVisible）为真才处理；
+     * 普通应用列表和直接挂载工具箱的游戏场景返回 false、仍走原路径。
+     */
+    private fun queueSceneToolboxExpand(module: XposedModule, wrapper: Any): Boolean {
+        if (!ConfigManager.getBoolean(PREF_ENABLED, true)) return false
+        val turbo = findPanelLayout(wrapper) ?: return false
+        val label = dockTypeLabel(turbo) ?: return false
+        if (label == "DockAssistantView" || label == "DefaultAssistantView") return false
+        val visible = runCatching {
+            turbo.javaClass.getMethod("W").invoke(turbo) as? Boolean
+        }.getOrNull() ?: return false
+        if (!visible) {
+            log(module, "scene dock $label: toolbox entry not visible (native box kept)")
+            return true
+        }
+        val expanded = runCatching {
+            turbo.javaClass.getMethod("X").invoke(turbo) as? Boolean
+        }.getOrNull() ?: return true
+        if (expanded) {
+            log(module, "scene dock $label: toolbox already expanded")
+            return true
+        }
+        val pending = runCatching {
+            turbo.javaClass.getMethod("setPendingToolboxExpand", Boolean::class.javaPrimitiveType)
+        }.getOrNull()
+        if (pending == null) {
+            logWarn(module, "scene dock $label: setPendingToolboxExpand unavailable")
+            return true
+        }
+        runCatching {
+            pending.isAccessible = true
+            pending.invoke(turbo, true)
+            log(module, "scene dock $label: toolbox expand queued")
+        }.onFailure { logWarn(module, "scene dock $label: queue failed: ${it.message}") }
+        return true
     }
 
     /** 通过宿主场景名称常量定位类型状态，打开动画及面板挂载之前就已有效。 */

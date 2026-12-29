@@ -76,6 +76,7 @@ internal fun AllAppsPage(
     prefs: PrefsRepository,
     onBack: () -> Unit,
     onOpenApps: () -> Unit,
+    onOpenNames: () -> Unit,
 ) {
     val enabled = rememberBooleanPreference(prefs, PrefKeys.ALL_APPS_CUSTOM_ENABLED, false)
     val mode = rememberStringPreference(prefs, PrefKeys.ALL_APPS_CUSTOM_MODE, MODE_BLACKLIST)
@@ -200,10 +201,179 @@ internal fun AllAppsPage(
                     icon = null,
                     onClick = onOpenApps,
                 )
+                SettingsActionWithArrow(
+                    title = stringResource(R.string.all_apps_custom_names_title),
+                    summary = stringResource(R.string.all_apps_custom_names_summary),
+                    icon = null,
+                    onClick = onOpenNames,
+                )
             }
         }
     }
 }
+
+/**
+ * 按显示名屏蔽应用。
+ *
+ * 设置页候选与 Hook 侧使用同一个标签来源（launcher activity 的 label），否则
+ * 勾了「抖音」而宿主里显示的是另一个名字时永远匹配不上。同名应用合并成一行，
+ * 勾选一次把该名字写入 `all_apps_custom_names`，之后即使包名变了也照样命中。
+ */
+@Composable
+internal fun CustomAppNamesPage(prefs: PrefsRepository, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val selected = rememberStringSetPreference(prefs, PrefKeys.ALL_APPS_CUSTOM_NAMES)
+    val appsState = produceState<List<LaunchableApp>?>(initialValue = null, key1 = context) {
+        value = withContext(Dispatchers.IO) { loadLaunchableApps(context) }
+    }
+    val apps = appsState.value
+    val namedApps = remember(apps) {
+        apps?.groupBy { it.label.trim() }?.map { (label, members) ->
+            NamedApp(label, members.first().icon, members.map { it.packageName }.distinct())
+        }?.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+    }
+    var query by remember { mutableStateOf("") }
+    var searchExpanded by remember { mutableStateOf(false) }
+    val filteredApps = remember(namedApps, query) {
+        val source = namedApps ?: emptyList()
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) source else source.filter {
+            it.label.lowercase().contains(needle) ||
+                it.packages.any { pkg -> pkg.lowercase().contains(needle) }
+        }
+    }
+    val orphanNames = remember(namedApps, selected.value) {
+        val installed = namedApps?.map { it.label }?.toSet() ?: emptySet()
+        selected.value.filter { it !in installed }.sortedWith(String.CASE_INSENSITIVE_ORDER)
+    }
+
+    fun toggle(name: String) {
+        val next = if (name in selected.value) selected.value - name else selected.value + name
+        selected.value = next
+        prefs.putStringSet(PrefKeys.ALL_APPS_CUSTOM_NAMES, next)
+    }
+
+    DetailPage(title = stringResource(R.string.all_apps_custom_names_title), onBack = onBack) {
+        item {
+            Text(
+                text = stringResource(R.string.all_apps_custom_names_hint),
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+        item {
+            SearchBar(
+                inputField = {
+                    InputField(
+                        query = query,
+                        onQueryChange = { query = it },
+                        onSearch = {},
+                        expanded = searchExpanded,
+                        onExpandedChange = { searchExpanded = it },
+                        label = stringResource(R.string.search_apps),
+                    )
+                },
+                onExpandedChange = { searchExpanded = it },
+                expanded = searchExpanded,
+                outsideEndAction = {
+                    Text(
+                        text = stringResource(R.string.cancel),
+                        modifier = Modifier
+                            .padding(horizontal = 12.dp)
+                            .clickable(
+                                interactionSource = null,
+                                indication = null,
+                            ) { searchExpanded = false },
+                        color = MiuixTheme.colorScheme.primary,
+                    )
+                },
+            ) {}
+        }
+        if (orphanNames.isNotEmpty()) {
+            item { SectionTitle(stringResource(R.string.all_apps_custom_names_orphans)) }
+            item {
+                Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
+                    orphanNames.forEach { name ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = name,
+                                modifier = Modifier.weight(1f),
+                                color = MiuixTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = stringResource(R.string.all_apps_custom_names_remove),
+                                modifier = Modifier
+                                    .clickable { toggle(name) }
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                color = MiuixTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (apps == null) {
+            item {
+                AnimatedVisibility(visible = true, enter = fadeIn(), exit = fadeOut()) {
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(size = 28.dp)
+                    }
+                }
+            }
+        } else if (filteredApps.isEmpty()) {
+            item { Text(stringResource(R.string.all_apps_no_apps)) }
+        } else {
+            items(filteredApps.size, key = { filteredApps[it].label }) { index ->
+                val app = filteredApps[index]
+                Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { toggle(app.label) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppIcon(app.icon, Modifier.size(44.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = app.label,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = app.packages.joinToString(", "),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Checkbox(
+                            state = ToggleableState(app.label in selected.value),
+                            onClick = { toggle(app.label) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class NamedApp(
+    val label: String,
+    val icon: Bitmap,
+    val packages: List<String>,
+)
 
 @Composable
 internal fun CustomAppsPage(prefs: PrefsRepository, onBack: () -> Unit) {

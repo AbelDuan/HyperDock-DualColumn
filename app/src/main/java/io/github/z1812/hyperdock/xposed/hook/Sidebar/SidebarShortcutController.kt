@@ -1203,6 +1203,7 @@ internal object SidebarShortcutController {
         if (!SidebarAppFilter.enabled()) return original
         val selected = SidebarAppFilter.selected()
         val whitelist = SidebarAppFilter.whitelist()
+        val blockedNames = if (whitelist) emptySet() else SidebarAppFilter.blockedNames()
         val hideSystem = !whitelist && !ConfigManager.getBoolean(PrefKeys.ALL_APPS_SHOW_SYSTEM, true)
         val systemFlags = android.content.pm.ApplicationInfo.FLAG_SYSTEM or
             android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
@@ -1215,14 +1216,17 @@ internal object SidebarShortcutController {
         }
         return original.filter { item ->
             val pkg = packageNameOf(item, selected)
+            // 黑名单先判：包名命中或显示名命中都算；最近应用置顶不再豁免，
+            // 否则「刚用过的应用」永远藏不住。
+            val blacklisted = !pkg.isNullOrEmpty() && !whitelist &&
+                (pkg in selected || SidebarAppFilter.nameBlacklisted(pkg, blockedNames))
             when {
                 pkg.isNullOrEmpty() -> true
-                // 黑名单先判：最近应用置顶不再豁免，否则「刚用过的应用」永远藏不住。
-                !whitelist && pkg in selected -> false
+                blacklisted -> false
                 pkg in bypassPackages -> true
                 hideSystem && isSystemPackage(pkg) -> false
                 whitelist -> pkg in selected
-                else -> pkg !in selected
+                else -> true
             }
         }
     }
@@ -1238,12 +1242,16 @@ internal object SidebarShortcutController {
         val blacklist = if (SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist()) {
             SidebarAppFilter.selected()
         } else emptySet()
-        if (blacklist.isEmpty()) return list
+        val names = if (SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist()) {
+            SidebarAppFilter.blockedNames()
+        } else emptySet()
+        if (blacklist.isEmpty() && names.isEmpty()) return list
         var out: ArrayList<Any>? = null
         for (index in list.indices) {
             val item = list[index]
             val pkg = SidebarAppFilter.packageOf(item, blacklist)
-            val drop = pkg != null && pkg in blacklist
+            val drop = pkg != null &&
+                (pkg in blacklist || SidebarAppFilter.nameBlacklisted(pkg, names))
             if (!drop) {
                 out?.add(item)
                 continue

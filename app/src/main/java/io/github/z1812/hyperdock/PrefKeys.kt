@@ -62,6 +62,8 @@ object PrefKeys {
     const val ALL_APPS_CUSTOM_ENABLED = "all_apps_custom_enabled"
     const val ALL_APPS_CUSTOM_MODE = "all_apps_custom_mode"
     const val ALL_APPS_CUSTOM_PACKAGES = "all_apps_custom_packages"
+    /** 按应用显示名屏蔽（黑名单模式生效）；包名会变的应用靠这个稳定隐藏。 */
+    const val ALL_APPS_CUSTOM_NAMES = "all_apps_custom_names"
     /** 全部应用面板/黑白名单是否包含系统应用；默认 true 保持旧行为。 */
     const val ALL_APPS_SHOW_SYSTEM = "all_apps_show_system"
     /** 旧的单选排序键，仅供启动时迁移，不再参与同步。 */
@@ -151,6 +153,7 @@ object PrefKeys {
         ALL_APPS_CUSTOM_ENABLED,
         ALL_APPS_CUSTOM_MODE,
         ALL_APPS_CUSTOM_PACKAGES,
+        ALL_APPS_CUSTOM_NAMES,
         ALL_APPS_SHOW_SYSTEM,
         ALL_APPS_RECENT_OPEN_ENABLED,
         ALL_APPS_RECENT_TASK_ENABLED,

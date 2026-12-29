@@ -81,12 +81,34 @@ object SidebarBackHook : BaseHook() {
     /** 接键 + 输入代理用的 1×1 辅助窗口；只在侧边栏展开期间存在。 */
     @Volatile private var keyWindow: KeyCatcherView? = null
 
+    /**
+     * 固定的全屏透明测量窗（不可触摸/不可聚焦），只用来读 IME insets 高度。
+     *
+     * 不能拿侧栏窗口自己的 insets 当高度：侧栏被整体上移后，它的窗口底边也
+     * 跟着离开屏幕底部，与 IME 的重叠高度变小，探测到的高度会从 628 变成
+     * 24；于是“复位 → 键盘又变 628 → 再上移”每 200ms 循环一次，表现为
+     * 输入法/面板不停弹出收缩闪烁。测量窗不随侧栏移动，insets 才是真实
+     * 键盘高度。
+     */
+    @Volatile private var imeMonitor: ImeMonitorView? = null
+
     /** 面板自己的搜索框（宿主视图），输入文字要同步回它。 */
     @Volatile private var dockEdit: EditText? = null
     private var watchedDockEdit: EditText? = null
 
     /** 侧边栏浮层根 View；输入法弹出时整体上移，避免盖住搜索界面。 */
     @Volatile private var dockWindowRoot: View? = null
+    /**
+     * 侧边栏窗口在未被输入法抬起时的 y（WindowManager.LayoutParams.y）。
+     *
+     * 抬升必须移动真正的窗口而不是给根 View 设 translationY：translationY 只改绘制
+     * 变换，系统的输入窗口 frame / 触摸坐标仍停在原处，抬升多少像素，点击就整体
+     * 偏下多少像素（点搜索结果会点到别的条目或直接落到侧栏容器背景，把侧栏关掉）。
+     * 移动窗口后表面和输入区域一起走，触摸坐标不需要任何补偿。
+     */
+    @Volatile private var dockBaseY = 0
+    /** 守卫：当前这次 updateViewLayout 是本模块自己发起的（不要重新记基准/反改）。 */
+    private var selfWindowUpdate = false
     /** 输入法上报的可见高度（px），0 表示未弹出。 */
     @Volatile private var imeHeight = 0
     /** 当前施加在浮层根上的上移量（px）。 */
@@ -279,17 +301,30 @@ object SidebarBackHook : BaseHook() {
         val view = args.getOrNull(0) as? View ?: return
         val params = args.getOrNull(1) as? WindowManager.LayoutParams ?: return
         if (params.type != DOCK_WINDOW_TYPE) return
-        // 我们自己的辅助窗口也是 SYSTEM_ALERT，别把自己当成侧边栏。
-        if (view === keyWindow) return
+        // 我们自己的辅助窗口也是 SYSTEM_ALERT，别把自己当成侧边栏（尤其全屏
+        // 透明的 IME 测量窗，尺寸和侧栏一样是全屏，仅靠尺寸识别会误判）。
+        if (view is KeyCatcherView || view is ImeMonitorView) return
 
         val fullBleed = params.width == ViewGroup.LayoutParams.MATCH_PARENT &&
             params.height == ViewGroup.LayoutParams.MATCH_PARENT
         if (!isDockWindow(view, fullBleed)) return
+        // 本模块自己 updateViewLayout 触发的回调：不再重复登记/调度探测。
+        if (selfWindowUpdate) return
 
         if (dockWindowRoot !== view) {
             resetImeShift()
             dockWindowRoot = view
-            log(module, "dock window root=${view.javaClass.name}")
+            dockBaseY = params.y
+            log(module, "dock window root=${view.javaClass.name} baseY=$dockBaseY")
+        } else if (!selfWindowUpdate) {
+            if (appliedImeShift == 0) {
+                // 宿主自己在窗口未被抬起时调整了 y，以它为准，避免之后复位到旧基准。
+                if (params.y != dockBaseY) dockBaseY = params.y
+            } else {
+                // 抬起期间宿主重新提交布局：保持我们算好的 y，否则触摸又和画面对不上。
+                val targetY = dockBaseY - appliedImeShift
+                if (params.y != targetY) params.y = targetY
+            }
         }
         dockView = view
         expanded = fullBleed
@@ -496,6 +531,7 @@ object SidebarBackHook : BaseHook() {
         if (keyWindow != null) return
         val context = dockRoot.context?.applicationContext ?: return
         val wm = context.getSystemService(WindowManager::class.java) ?: return
+        ensureImeMonitor(module, context, wm)
         val view = KeyCatcherView(context, module)
         view.edit.addTextChangedListener(proxyWatcher)
         view.edit.setOnEditorActionListener { _, actionId, _ ->
@@ -521,7 +557,9 @@ object SidebarBackHook : BaseHook() {
             .onSuccess {
                 keyWindow = view
                 dockEdit = null
-                view.onImeHeight = { height -> onImeHeightChanged(module, height) }
+                // IME 高度改由固定的全屏测量窗提供；1×1 窗口的 insets 只能看到
+                // 它与键盘 1px 的重叠，不能当真实高度用。
+                view.onImeHeight = null
                 log(module, "back-key window added")
                 dockRoot.post { resolveSearchField(module, dockRoot) }
                 view.requestApplyInsets()
@@ -535,15 +573,59 @@ object SidebarBackHook : BaseHook() {
     private fun removeKeyWindow(module: XposedModule) {
         resetImeShift()
         imeHeight = 0
-        val view = keyWindow ?: return
-        hideProxyIme(module)
-        keyWindow = null
-        lastPanelFocusable = false
+        val view = keyWindow
+        if (view != null) {
+            hideProxyIme(module)
+            keyWindow = null
+            lastPanelFocusable = false
+            runCatching {
+                view.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
+            }.onSuccess {
+                log(module, "back-key window removed")
+            }.onFailure { logWarn(module, "remove back-key window failed: ${it.message}") }
+        }
+        removeImeMonitor(module)
+    }
+
+    /** 固定的全屏透明测量窗：只读 IME insets，不接触摸/焦点。 */
+    private fun ensureImeMonitor(module: XposedModule, context: Context, wm: WindowManager) {
+        if (imeMonitor != null) return
+        val view = ImeMonitorView(context)
+        val params = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+            title = "HyperDockImeMonitor"
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+        }
+        runCatching { wm.addView(view, params) }
+            .onSuccess {
+                imeMonitor = view
+                view.onImeHeight = { height -> onImeHeightChanged(module, height) }
+                view.requestApplyInsets()
+                view.post {
+                    view.rootWindowInsets?.let { view.dispatchApplyWindowInsets(it) }
+                }
+            }
+            .onFailure { logWarn(module, "add ime monitor failed: ${it.message}") }
+    }
+
+    private fun removeImeMonitor(module: XposedModule) {
+        val view = imeMonitor ?: return
+        imeMonitor = null
+        view.onImeHeight = null
         runCatching {
             view.context.getSystemService(WindowManager::class.java)?.removeViewImmediate(view)
-        }.onSuccess {
-            log(module, "back-key window removed")
-        }.onFailure { logWarn(module, "remove back-key window failed: ${it.message}") }
+        }.onFailure { logWarn(module, "remove ime monitor failed: ${it.message}") }
     }
 
     /** 输入法可见性/高度变化：把整个侧栏抬到 IME 上方或恢复原位。 */
@@ -569,21 +651,23 @@ object SidebarBackHook : BaseHook() {
             applyImeShift(module, imeHeight)
             return
         }
-        root.translationY = 0f
-        appliedImeShift = 0
-        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen() ?: return
+        val bounds = SidebarColumnsHook.allAppsPanelBoundsInWindow() ?: return
+        val panelTop = dockBaseY + bounds.top
+        val panelBottom = dockBaseY + bounds.bottom
         val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
-        if (bounds.bottom <= (screenHeight * 0.75f).toInt()) return
+        if (panelBottom <= (screenHeight * 0.75f).toInt()) {
+            applyWindowShift(module, 0)
+            return
+        }
         val density = root.resources.displayMetrics.density
         val topInset = runCatching {
             root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0
         }.getOrDefault(0)
         val targetTop = topInset + (12f * density).roundToInt()
-        val shift = (bounds.top - targetTop).coerceAtLeast(0)
+        val shift = (panelTop - targetTop).coerceAtLeast(0)
         if (shift > 0) {
-            root.translationY = -shift.toFloat()
-            appliedImeShift = shift
-            log(module, "search lift=$shift panel=${bounds.top}..${bounds.bottom} screenH=$screenHeight")
+            applyWindowShift(module, shift)
+            log(module, "search lift=$shift panel=$panelTop..$panelBottom screenH=$screenHeight")
         }
     }
 
@@ -619,40 +703,39 @@ object SidebarBackHook : BaseHook() {
     }
 
     private fun probeImeHeight(module: XposedModule, verbose: Boolean): Int {
-        val kw = keyWindow
-        val root = dockWindowRoot
         var height = 0
         var source = "none"
-        val keyInsets = kw?.rootWindowInsets
-        if (keyInsets != null && keyInsets.isVisible(WindowInsets.Type.ime())) {
-            height = keyInsets.getInsets(WindowInsets.Type.ime()).bottom
-            source = "key"
-        }
-        if (height <= 0) {
-            val rootInsets = root?.rootWindowInsets
-            if (rootInsets != null && rootInsets.isVisible(WindowInsets.Type.ime())) {
-                height = rootInsets.getInsets(WindowInsets.Type.ime()).bottom
-                source = "dock"
-            }
-        }
         var frameIme = 0
-        val frameView = kw ?: root
-        if (frameView != null) {
-            val frame = android.graphics.Rect()
-            frameView.getWindowVisibleDisplayFrame(frame)
-            val screenHeight = frameView.resources.displayMetrics.heightPixels
-            frameIme = (screenHeight - frame.bottom).coerceAtLeast(0)
-            if (frameIme > 0 && frameIme < 400) frameIme = 0 // 只有导航栏，不算 IME
-            if (height <= 0 && frameIme > 0) {
-                height = frameIme
-                source = "frame"
+        var keyVis = false
+        val monitor = imeMonitor
+        val monitorInsets = monitor?.rootWindowInsets
+        if (monitor != null && monitorInsets != null) {
+            // 固定全屏测量窗：不随侧栏移动，insets 就是真实键盘高度。
+            keyVis = monitorInsets.isVisible(WindowInsets.Type.ime())
+            if (keyVis) {
+                height = monitorInsets.getInsets(WindowInsets.Type.ime()).bottom
+                source = "monitor"
+            }
+        } else {
+            // 测量窗尚未就绪时的过渡兜底，只用于窗口刚创建的那几毫秒。
+            val keyInsets = keyWindow?.rootWindowInsets
+            keyVis = keyInsets?.isVisible(WindowInsets.Type.ime()) ?: false
+            if (keyVis) {
+                height = keyInsets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
+                source = "key"
+            }
+            if (height <= 0) {
+                val rootInsets = dockWindowRoot?.rootWindowInsets
+                if (rootInsets != null && rootInsets.isVisible(WindowInsets.Type.ime())) {
+                    height = rootInsets.getInsets(WindowInsets.Type.ime()).bottom
+                    source = "dock"
+                }
             }
         }
         if (verbose) {
             log(
                 module,
-                "ime probe source=$source height=$height frameIme=$frameIme " +
-                    "keyVis=${keyInsets?.isVisible(WindowInsets.Type.ime())}",
+                "ime probe source=$source height=$height frameIme=$frameIme keyVis=$keyVis",
             )
         }
         return height
@@ -665,51 +748,114 @@ object SidebarBackHook : BaseHook() {
             return
         }
         val previous = appliedImeShift
-        // 先把这次加上的位移去掉，再按当前布局坐标重新计算。
-        root.translationY = 0f
-        appliedImeShift = 0
         if (height <= 0) {
+            applyWindowShift(module, 0)
             log(module, "ime shift probe height=$height prev=$previous")
             if (previous != 0) log(module, "ime shift cleared")
             return
         }
-        val bounds = SidebarColumnsHook.allAppsPanelBoundsOnScreen()
+        val bounds = SidebarColumnsHook.allAppsPanelBoundsInWindow()
         if (bounds == null) {
             log(module, "ime shift probe height=$height bounds=null prev=$previous")
             return
         }
+        val panelTop = dockBaseY + bounds.top
+        val panelBottom = dockBaseY + bounds.bottom
         val screenHeight = root.resources?.displayMetrics?.heightPixels ?: return
         val imeTop = screenHeight - height
-        val need = bounds.bottom - imeTop
+        val need = panelBottom - imeTop
         if (need <= 0) {
-            log(module, "ime shift probe height=$height bounds=${bounds.top}..${bounds.bottom} need=$need")
+            applyWindowShift(module, 0)
+            log(module, "ime shift probe height=$height bounds=$panelTop..$panelBottom need=$need")
             if (previous != 0) log(module, "ime shift cleared")
             return
         }
         val topInset = runCatching {
             root.rootWindowInsets?.getInsets(WindowInsets.Type.statusBars())?.top ?: 0
         }.getOrDefault(0)
-        val maxShift = (bounds.top - topInset).coerceAtLeast(0)
+        val maxShift = (panelTop - topInset).coerceAtLeast(0)
         val shift = minOf(need, maxShift)
-        if (shift > 0) {
-            root.translationY = -shift.toFloat()
-            appliedImeShift = shift
-        }
+        applyWindowShift(module, shift)
         if (shift != previous) {
             log(
                 module,
-                "ime shift=$shift imeH=$height panel=${bounds.top}..${bounds.bottom} screenH=$screenHeight",
+                "ime shift=$shift imeH=$height panel=$panelTop..$panelBottom screenH=$screenHeight",
             )
         }
     }
 
+    /**
+     * 通过 WindowManager.LayoutParams.y 平移整个侧边栏窗口。
+     *
+     * 不能用 View.translationY：那只改绘制，输入窗口 frame 不动，触摸命中会和画面
+     * 错开（键盘把面板抬高多少，点击就偏下多少）。改 LayoutParams 后窗口的触摸区域
+     * 和 IME insets 一起移动，横竖屏/折叠屏下坐标都由系统按实际窗口 frame 分发。
+     */
+    private fun applyWindowShift(module: XposedModule, shift: Int) {
+        val root = dockWindowRoot ?: return
+        val lp = root.layoutParams as? WindowManager.LayoutParams
+        if (lp == null) {
+            logWarn(module, "window shift skipped: layoutParams=${root.layoutParams?.javaClass?.name}")
+            return
+        }
+        val targetY = dockBaseY - shift
+        if (lp.y != targetY) {
+            val wm = root.context?.getSystemService(WindowManager::class.java)
+            if (wm == null) {
+                logWarn(module, "window shift skipped: WindowManager unavailable")
+                return
+            }
+            lp.y = targetY
+            selfWindowUpdate = true
+            try {
+                runCatching { wm.updateViewLayout(root, lp) }
+                    .onFailure { logWarn(module, "window shift failed: ${it.message}") }
+            } finally {
+                selfWindowUpdate = false
+            }
+        }
+        appliedImeShift = shift
+    }
+
     private fun resetImeShift() {
         stopImePolling()
-        val root = dockWindowRoot ?: return
-        if (appliedImeShift != 0 || root.translationY != 0f) {
-            root.translationY = 0f
+        val root = dockWindowRoot
+        if (root != null && appliedImeShift != 0) {
+            val lp = root.layoutParams as? WindowManager.LayoutParams
+            if (lp != null && lp.y != dockBaseY) {
+                val wm = root.context?.getSystemService(WindowManager::class.java)
+                lp.y = dockBaseY
+                selfWindowUpdate = true
+                try {
+                    runCatching { wm?.updateViewLayout(root, lp) }
+                } finally {
+                    selfWindowUpdate = false
+                }
+            }
         }
         appliedImeShift = 0
+    }
+
+    /** 全屏、不可触摸/不可聚焦的透明窗：只为读取稳定不变的 IME insets。 */
+    private class ImeMonitorView(context: Context) : FrameLayout(context) {
+        var onImeHeight: ((Int) -> Unit)? = null
+        private var lastImeHeight = -1
+
+        init {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+        }
+
+        override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+            val visible = insets.isVisible(WindowInsets.Type.ime())
+            val height = if (visible) insets.getInsets(WindowInsets.Type.ime()).bottom else 0
+            if (height != lastImeHeight) {
+                lastImeHeight = height
+                onImeHeight?.invoke(height)
+            }
+            return super.onApplyWindowInsets(insets)
+        }
     }
 
     /**

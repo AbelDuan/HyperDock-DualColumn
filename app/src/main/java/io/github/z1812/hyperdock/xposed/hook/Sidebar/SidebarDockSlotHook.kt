@@ -628,16 +628,15 @@ object SidebarDockSlotHook : BaseHook() {
      */
     private fun strip(list: List<Any>): List<Any> {
         val existing = slotItem
-        val blacklist = if (SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist()) {
-            SidebarAppFilter.selected()
-        } else emptySet()
-        if (existing == null && blacklist.isEmpty()) return list
+        val hasRules = SidebarAppFilter.enabled() && !SidebarAppFilter.whitelist() &&
+            SidebarAppFilter.hasBlacklistRules()
+        if (existing == null && !hasRules) return list
         var out: ArrayList<Any>? = null
         var hidden = 0
         for (index in list.indices) {
             val item = list[index]
             val dropSlot = existing != null && item === existing
-            val dropApp = !dropSlot && blacklist.isNotEmpty() && isBlacklistedApp(item, blacklist)
+            val dropApp = !dropSlot && hasRules && isBlacklistedApp(item)
             if (!dropSlot && !dropApp) {
                 out?.add(item)
                 continue
@@ -654,12 +653,12 @@ object SidebarDockSlotHook : BaseHook() {
     }
 
     /** 该条目是否是黑名单里的应用（速记/分割线/槽位没有包名，永远不算）。 */
-    private fun isBlacklistedApp(item: Any, blacklist: Set<String>): Boolean {
+    private fun isBlacklistedApp(item: Any): Boolean {
         if (item === slotItem) return false
         if (item.javaClass == SidebarDockState.shorthandClass) return false
         if (item.javaClass == SidebarDockState.dividerClass) return false
-        val pkg = SidebarAppFilter.packageOf(item, blacklist) ?: return false
-        return pkg in blacklist
+        val pkg = SidebarAppFilter.packageOf(item, SidebarAppFilter.selected()) ?: return false
+        return SidebarAppFilter.blacklisted(pkg)
     }
 
     /**
@@ -690,18 +689,18 @@ object SidebarDockSlotHook : BaseHook() {
     /** 上次注入时生效的黑名单指纹；变化时禁用「列表没变就复用」的短路。 */
     @Volatile private var lastBlacklistToken = 0
 
-    /** 当前生效的黑名单指纹：名单关闭/白名单模式下恒为 0。 */
+    /** 当前生效的黑名单指纹（包名 + 按名屏蔽）；名单关闭/白名单模式下恒为 0。 */
     private fun blacklistToken(): Int =
         if (!SidebarAppFilter.enabled() || SidebarAppFilter.whitelist()) 0
-        else SidebarAppFilter.selected().hashCode()
+        else 31 * SidebarAppFilter.selected().hashCode() + SidebarAppFilter.blockedNames().hashCode()
 
     /** 最近一次 strip 因黑名单剔除的条目数（日志用，便于确认过滤真的生效）。 */
     @Volatile private var lastBlacklistDropped = 0
 
-    /** 生效中的黑名单条数，只用于日志。 */
+    /** 生效中的黑名单条数（包名 + 按名屏蔽），只用于日志。 */
     private fun blacklistSize(): Int =
         if (!SidebarAppFilter.enabled() || SidebarAppFilter.whitelist()) 0
-        else SidebarAppFilter.selected().size
+        else SidebarAppFilter.selected().size + SidebarAppFilter.blockedNames().size
 
     private fun inject(module: XposedModule, list: List<Any>): List<Any> {
         SidebarDockState.slotItem = null

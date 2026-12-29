@@ -1,6 +1,8 @@
 package io.github.z1812.hyperdock.xposed.hook.Sidebar
 
 import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import io.github.z1812.hyperdock.PrefKeys
 import io.github.z1812.hyperdock.quicklaunch.QuickLaunchFormat
 import io.github.z1812.hyperdock.xposed.ConfigManager
@@ -36,7 +38,68 @@ internal object SidebarAppFilter {
         ConfigManager.getStringSet(PrefKeys.ALL_APPS_CUSTOM_PACKAGES, emptySet())
 
     /**
-     * 是否被明确加入黑名单。
+     * 按应用显示名屏蔽的名称集合（只在黑名单模式生效）。
+     *
+     * 一些应用每次更新都会换包名（马甲包/随机包名），但显示名不变；包名黑名单对
+     * 它们永远要重配一次。这里按用户在设置页看到的显示名保存，匹配时用同一个
+     * 名称来源（launcher activity 的 label，退回 application label）。
+     */
+    fun blockedNames(): Set<String> =
+        ConfigManager.getStringSet(PrefKeys.ALL_APPS_CUSTOM_NAMES, emptySet())
+            .mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+            .toSet()
+
+    /** 黑名单规则（包名或名称）是否非空。 */
+    fun hasBlacklistRules(): Boolean = selected().isNotEmpty() || blockedNames().isNotEmpty()
+
+    /** 应用显示名缓存：同一进程内按包名复用，避免过滤整张列表时反复查 PackageManager。 */
+    private val labelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * 应用在侧栏/列表里显示的名字。
+     *
+     * 与设置页 [loadLaunchableApps] 用同一条路径：先取 launcher activity 的 label，
+     * 没有 launcher activity 时退回 application label。这样页面上勾选「抖音」时
+     * 保存的名字就是侧栏里那个「抖音」。
+     */
+    fun labelOf(packageName: String): String? {
+        if (packageName.isEmpty()) return null
+        labelCache[packageName]?.let { return it }
+        val context = appContext() ?: return null
+        val pm = context.packageManager
+        val label = runCatching {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setPackage(packageName)
+            val launchLabel = pm.queryIntentActivities(intent, 0)
+                .firstNotNullOfOrNull { it.activityInfo?.loadLabel(pm)?.toString()?.trim() }
+            if (!launchLabel.isNullOrEmpty()) {
+                launchLabel
+            } else {
+                val info = pm.getApplicationInfo(packageName, 0)
+                pm.getApplicationLabel(info).toString().trim()
+            }
+        }.getOrNull()
+        if (label.isNullOrEmpty()) return null
+        labelCache[packageName] = label
+        return label
+    }
+
+    /** 显示名是否命中「按应用名屏蔽」。 */
+    fun nameBlacklisted(packageName: String, names: Set<String> = blockedNames()): Boolean {
+        if (names.isEmpty()) return false
+        val label = labelOf(packageName) ?: return false
+        return label in names
+    }
+
+    private fun appContext(): Context? = runCatching {
+        Class.forName("android.app.ActivityThread")
+            .getMethod("currentApplication")
+            .invoke(null) as? Context
+    }.getOrNull()
+
+    /**
+     * 是否被明确加入黑名单（包名命中，或显示名命中「按应用名屏蔽」）。
      *
      * 黑名单优先于其它所有规则：最近应用置顶、速记旁那一格、注入的快捷方式
      * 都不再豁免 —— 用户点名不要的应用，侧边栏任何位置都不该出现。
@@ -44,7 +107,8 @@ internal object SidebarAppFilter {
     fun blacklisted(packageName: String?): Boolean {
         if (packageName.isNullOrEmpty()) return false
         if (!enabled() || whitelist()) return false
-        return packageName in selected()
+        if (packageName in selected()) return true
+        return nameBlacklisted(packageName)
     }
 
     /**

@@ -65,6 +65,7 @@ import io.github.z1812.hyperdock.compose.page.settings.BackupRestorePage
 import io.github.z1812.hyperdock.compose.page.settings.MiscPage
 import io.github.z1812.hyperdock.compose.page.settings.SidebarBehaviorPage
 import io.github.z1812.hyperdock.compose.page.settings.AllAppsPage
+import io.github.z1812.hyperdock.compose.page.settings.CustomAppNamesPage
 import io.github.z1812.hyperdock.compose.page.settings.CustomAppsPage
 import io.github.z1812.hyperdock.compose.page.settings.QuickActivitiesPickerPage
 import io.github.z1812.hyperdock.compose.page.settings.QuickAppsPickerPage
@@ -127,12 +128,14 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
     var visibleDetail by remember { mutableStateOf<SettingsDetail?>(null) }
     var detailShown by remember { mutableStateOf(false) }
     var customAppsShown by remember { mutableStateOf(false) }
+    var customNamesShown by remember { mutableStateOf(false) }
     var quickAppsShown by remember { mutableStateOf(false) }
     var quickActivitiesShown by remember { mutableStateOf(false) }
     var quickSlotShown by remember { mutableStateOf(false) }
     var quickPickerApp by remember { mutableStateOf<Pair<String, String>?>(null) }
     val detailNavigationState = rememberPredictiveNavigationLayerState()
     val customAppsNavigationState = rememberPredictiveNavigationLayerState()
+    val customNamesNavigationState = rememberPredictiveNavigationLayerState()
     val quickAppsNavigationState = rememberPredictiveNavigationLayerState()
     val quickActivitiesNavigationState = rememberPredictiveNavigationLayerState()
     val quickSlotNavigationState = rememberPredictiveNavigationLayerState()
@@ -235,6 +238,7 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
 
     fun closeDetail() {
         customAppsShown = false
+        customNamesShown = false
         quickActivitiesShown = false
         quickAppsShown = false
         quickSlotShown = false
@@ -259,7 +263,8 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
 
     PredictiveNavigationBackHandler(
         visible = detailShown,
-        enabled = detailShown && !customAppsShown && !quickAppsShown && !quickActivitiesShown && !quickSlotShown,
+        enabled = detailShown && !customAppsShown && !customNamesShown && !quickAppsShown &&
+            !quickActivitiesShown && !quickSlotShown,
         state = detailNavigationState,
         maxTranslationPercent = predictiveBackMaxTranslation.value,
         onDismiss = { detailShown = false },
@@ -277,6 +282,14 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
         state = customAppsNavigationState,
         maxTranslationPercent = predictiveBackMaxTranslation.value,
         onDismiss = { customAppsShown = false },
+    )
+
+    PredictiveNavigationBackHandler(
+        visible = customNamesShown,
+        enabled = customNamesShown,
+        state = customNamesNavigationState,
+        maxTranslationPercent = predictiveBackMaxTranslation.value,
+        onDismiss = { customNamesShown = false },
     )
 
     PredictiveNavigationBackHandler(
@@ -382,6 +395,10 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
                                         customAppsShown = true
                                         detailBackgroundState = customAppsNavigationState
                                     },
+                                    onOpenNames = {
+                                        customNamesShown = true
+                                        detailBackgroundState = customNamesNavigationState
+                                    },
                                 )
                                 SettingsDetail.SidebarBehavior -> SidebarBehaviorPage(
                                     prefs,
@@ -428,6 +445,28 @@ internal fun HyperDockAppRoot(prefs: PrefsRepository) {
                                 CustomAppsPage(
                                     prefs = prefs,
                                     onBack = { customAppsShown = false },
+                                )
+                            }
+                        }
+                    }
+
+                    PredictiveNavigationBackdrop(
+                        state = customNamesNavigationState,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+
+                    BarBlurHost(
+                        enabled = blurBars.value,
+                    ) {
+                        BarBackdropContent(modifier = Modifier.fillMaxSize()) {
+                            PredictiveNavigationLayer(
+                                visible = customNamesShown,
+                                state = customNamesNavigationState,
+                                maxTranslationPercent = predictiveBackMaxTranslation.value,
+                            ) {
+                                CustomAppNamesPage(
+                                    prefs = prefs,
+                                    onBack = { customNamesShown = false },
                                 )
                             }
                         }

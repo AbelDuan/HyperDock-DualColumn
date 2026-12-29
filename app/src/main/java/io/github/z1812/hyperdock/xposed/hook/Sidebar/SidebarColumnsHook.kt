@@ -792,7 +792,7 @@ object SidebarColumnsHook : BaseHook() {
      * 搜索框弹出输入法后，需要把整个面板抬到 IME 上方，这里给输入法代理提供
      * 实测的面板上下边界（包含宿主给面板加的边距），不用猜 dp。
      */
-    internal fun allAppsPanelBoundsOnScreen(): Rect? {
+    internal fun allAppsPanelBoundsInWindow(): Rect? {
         val turbo = turboClass ?: return null
         val recycler = allAppsRecycler()
         var panel: View? = null
@@ -812,7 +812,7 @@ object SidebarColumnsHook : BaseHook() {
         val view = panel ?: return null
         if (!view.isAttachedToWindow || !view.isShown || view.width <= 0 || view.height <= 0) return null
         val location = IntArray(2)
-        view.getLocationOnScreen(location)
+        view.getLocationInWindow(location)
         return Rect(location[0], location[1], location[0] + view.width, location[1] + view.height)
     }
 

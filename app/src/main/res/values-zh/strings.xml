@@ -60,6 +60,11 @@
     <string name="all_apps_blacklist">黑名单：隐藏已选择应用</string>
     <string name="all_apps_custom_apps">自定义应用</string>
     <string name="all_apps_custom_apps_summary">选择需要显示或隐藏的应用；名单内容与系统应用开关无关</string>
+    <string name="all_apps_custom_names_title">按应用名屏蔽</string>
+    <string name="all_apps_custom_names_summary">按显示名隐藏应用；同名应用一起隐藏，包名变化后仍然生效</string>
+    <string name="all_apps_custom_names_hint">仅在黑名单模式生效。勾选一个名称会隐藏所有使用该名称的应用。</string>
+    <string name="all_apps_custom_names_orphans">已屏蔽、但当前没有对应已安装应用的名称</string>
+    <string name="all_apps_custom_names_remove">移除</string>
     <string name="all_apps_show_system">显示系统应用</string>
     <string name="all_apps_show_system_summary">仅黑名单模式生效：关闭后侧边栏隐藏全部系统应用，只保留第三方应用（再叠加黑名单）</string>
     <string name="all_apps_recent_title">最近应用置顶</string>
